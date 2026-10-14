@@ -3,7 +3,7 @@ import { Notification, UserRole } from "@prisma/client";
 import { PrismaService } from "src/prisma/prisma.service";
 import admin from "firebase-admin";
 import { env } from "src/config";
-import { sendOffersTemplate } from "./helper/sendMessages";
+import { sendOffersTemplate, sendPartnerTemplate } from "./helper/sendMessages";
 import { SendBroadcastDto } from "./notification.dto";
 
 admin.initializeApp({
@@ -168,7 +168,33 @@ export class NotificationService {
     let successCount = 0;
     let failureCount = 0;
 
-    if (isWhatsApp) {
+    if (isWhatsApp && data.role === "PARTNER") {
+      // Limit concurrent requests. Each recipient gets a separate API call.
+      const batchSize = 10;
+
+      for (let i = 0; i < users.length; i += batchSize) {
+        const batch = users.slice(i, i + batchSize);
+
+        const outcomes = await Promise.allSettled(
+          batch.map((user) => sendPartnerTemplate(user.phone!)),
+        );
+
+        outcomes.forEach((outcome, index) => {
+          if (outcome.status === "fulfilled") {
+            successCount++;
+          } else {
+            failureCount++;
+
+            console.warn(
+              `WhatsApp request failed for user ${batch[index].id}:`,
+              outcome.reason instanceof Error
+                ? outcome.reason.message
+                : "Unknown error",
+            );
+          }
+        });
+      }
+    } else if (isWhatsApp) {
       // Limit concurrent requests. Each recipient gets a separate API call.
       const batchSize = 10;
 
