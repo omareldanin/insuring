@@ -19,8 +19,8 @@ export class SendBroadcastDto {
   @IsString()
   title?: string;
 
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
   content: string;
 
   @IsOptional()
