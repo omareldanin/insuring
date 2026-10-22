@@ -25,8 +25,8 @@ export async function sendOffersTemplate(rawPhone: string, content: string) {
     to,
     type: "template",
     template: {
-      name: "offers",
-      language: { code: "en" },
+      name: "notification",
+      language: { code: "ar" },
       components: [
         {
           type: "body",
