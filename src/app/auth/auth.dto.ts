@@ -2,6 +2,7 @@ import { UserGender, UserRole } from "@prisma/client";
 import { Decimal } from "@prisma/client/runtime/library";
 import {
   IsEnum,
+  IsIn,
   IsNumber,
   IsOptional,
   IsString,
@@ -47,7 +48,7 @@ export class SignupDto {
   @IsString()
   email: string;
 
-  @IsEnum(UserRole)
+  @IsIn([UserRole.CLIENT, UserRole.PARTNER])
   role: UserRole;
 
   @IsEnum(UserGender)

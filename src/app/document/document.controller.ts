@@ -14,7 +14,13 @@ import {
   UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
-import { DocumentService } from "./document.service";
+import {
+  DOCUMENT_STATUSES,
+  DocumentService,
+  DocumentStatus,
+  RENEWAL_STATUSES,
+  RenewalStatus,
+} from "./document.service";
 import {
   UploadFieldsInterceptor,
   UploadImageInterceptor,
@@ -29,14 +35,20 @@ import {
   createLifeDocumentDto,
   CreateRefundDto,
   CreateRenewDto,
+  ConfirmRenewalDto,
   updateDocument,
   UpdateRefundDto,
   UpdateRenewDto,
+  REFUND_STATUSES,
+  RefundStatus,
 } from "./document.dto";
 import { InsuranceTypeEnum } from "@prisma/client";
 import { NoFilesInterceptor } from "@nestjs/platform-express";
 import { UpdateDocumentDto } from "./update-document.dto";
 import { ParseDocumentDataPipe } from "./parse-json-body.pipe";
+
+/** Member photo slots accepted by PATCH /document/update/:id. */
+const MAX_EDITABLE_MEMBERS = 20;
 
 @Controller("document")
 export class DocumentController {
@@ -219,8 +231,8 @@ export class DocumentController {
   @UseInterceptors(NoFilesInterceptor())
   @UseGuards(JwtAuthGuard)
   @Post("renew")
-  createRenew(@Body() dto: CreateRenewDto) {
-    return this.service.createRenew(dto);
+  createRenew(@Body() dto: CreateRenewDto, @Req() req) {
+    return this.service.createRenew(dto, req.user);
   }
 
   @UploadImageInterceptor("paymentImage")
@@ -230,11 +242,12 @@ export class DocumentController {
     @Param("id", ParseIntPipe) id: number,
     @UploadedFile() file: Express.Multer.File,
     @Body() dto: UpdateRenewDto,
+    @Req() req,
   ) {
     if (file) {
       dto.paidImage = "uploads/" + file.filename;
     }
-    return this.service.updateRenew(id, dto);
+    return this.service.updateRenew(id, dto, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -247,7 +260,11 @@ export class DocumentController {
     ],
     "refund",
   )
-  createRefund(@Body() body: CreateRefundDto, @UploadedFiles() files) {
+  createRefund(
+    @Body() body: CreateRefundDto,
+    @UploadedFiles() files,
+    @Req() req,
+  ) {
     body.idImage = files.idImage?.[0]
       ? `uploads/refund/${files.idImage[0].filename}`
       : undefined;
@@ -260,7 +277,7 @@ export class DocumentController {
       ? `uploads/refund/${files.driveLicence[0].filename}`
       : undefined;
 
-    return this.service.createRefund(body);
+    return this.service.createRefund(body, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -277,6 +294,7 @@ export class DocumentController {
     @Param("id", ParseIntPipe) id: number,
     @Body() body: UpdateRefundDto,
     @UploadedFiles() files,
+    @Req() req,
   ) {
     if (files && files.idImage)
       body.idImage = `uploads/refund/${files.idImage[0].filename}`;
@@ -287,7 +305,7 @@ export class DocumentController {
     if (files && files.driveLicence)
       body.driveLicence = `uploads/refund/${files.driveLicence[0].filename}`;
 
-    return this.service.updateRefund(id, body);
+    return this.service.updateRefund(id, body, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -302,6 +320,8 @@ export class DocumentController {
     @Query("partnerId") partnerId?: string,
     @Query("confirmed") confirmed?: string,
     @Query("insuranceType") insuranceType?: InsuranceTypeEnum,
+    @Query("search") search?: string,
+    @Query("status") status?: string,
   ) {
     const loggedInUser = req.user as LoggedInUserType;
 
@@ -319,6 +339,10 @@ export class DocumentController {
         partnerId: partnerId ? Number(partnerId) : undefined,
         confirmed: confirmed !== undefined ? confirmed === "true" : undefined,
         insuranceType,
+        search: typeof search === "string" ? search : undefined,
+        status: DOCUMENT_STATUSES.includes(status as DocumentStatus)
+          ? (status as DocumentStatus)
+          : undefined,
       },
       loggedInUser,
     );
@@ -334,21 +358,26 @@ export class DocumentController {
     @Query("confirmed") confirmed?: string,
     @Query("paid") paid?: string,
     @Query("userId") userId?: string,
+    @Query("search") search?: string,
+    @Query("status") status?: string,
   ) {
     const loggedInUser = req.user as LoggedInUserType;
 
-    if (loggedInUser.role !== "ADMIN") {
-      userId = loggedInUser.id + "";
-    }
-
-    return this.service.getAllRenewRequests({
-      page: page ? Number(page) : undefined,
-      size: size ? Number(size) : undefined,
-      documentId: documentId ? Number(documentId) : undefined,
-      userId: userId ? Number(userId) : undefined,
-      confirmed: confirmed !== undefined ? confirmed === "true" : undefined,
-      paid: paid !== undefined ? paid === "true" : undefined,
-    });
+    return this.service.getAllRenewRequests(
+      {
+        page: page ? Number(page) : undefined,
+        size: size ? Number(size) : undefined,
+        documentId: documentId ? Number(documentId) : undefined,
+        userId: userId ? Number(userId) : undefined,
+        confirmed: confirmed !== undefined ? confirmed === "true" : undefined,
+        paid: paid !== undefined ? paid === "true" : undefined,
+        search: typeof search === "string" ? search : undefined,
+        status: RENEWAL_STATUSES.includes(status as RenewalStatus)
+          ? (status as RenewalStatus)
+          : undefined,
+      },
+      loggedInUser,
+    );
   }
 
   @UseGuards(JwtAuthGuard)
@@ -360,31 +389,35 @@ export class DocumentController {
     @Query("documentId") documentId?: string,
     @Query("status") status?: string,
     @Query("userId") userId?: string,
+    @Query("search") search?: string,
   ) {
     const loggedInUser = req.user as LoggedInUserType;
 
-    if (loggedInUser.role !== "ADMIN") {
-      userId = loggedInUser.id + "";
-    }
-    return this.service.getAllRefundRequests({
-      page: page ? Number(page) : undefined,
-      size: size ? Number(size) : undefined,
-      documentId: documentId ? Number(documentId) : undefined,
-      userId: userId ? Number(userId) : undefined,
-      status,
-    });
+    return this.service.getAllRefundRequests(
+      {
+        page: page ? Number(page) : undefined,
+        size: size ? Number(size) : undefined,
+        documentId: documentId ? Number(documentId) : undefined,
+        userId: userId ? Number(userId) : undefined,
+        status: REFUND_STATUSES.includes(status as RefundStatus)
+          ? (status as RefundStatus)
+          : undefined,
+        search: typeof search === "string" ? search : undefined,
+      },
+      loggedInUser,
+    );
   }
 
   @UseGuards(JwtAuthGuard)
   @Get("byDocumentNumber/:id")
-  getOneByDocumentNumber(@Param("id") id: string) {
-    return this.service.getOneByDocumentNumber(id);
+  getOneByDocumentNumber(@Param("id") id: string, @Req() req) {
+    return this.service.getOneByDocumentNumber(id, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
   @Get(":id")
-  getOne(@Param("id", ParseIntPipe) id: number) {
-    return this.service.getOne(id);
+  getOne(@Param("id", ParseIntPipe) id: number, @Req() req) {
+    return this.service.getOne(id, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -392,14 +425,19 @@ export class DocumentController {
   confirmDocument(
     @Param("id", ParseIntPipe) id: number,
     @Body() body: updateDocument,
+    @Req() req,
   ) {
-    return this.service.confirmDocument(id, body);
+    return this.service.confirmDocument(id, body, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
   @Patch("renew/confirm/:id")
-  confirmDocumentRenew(@Param("id", ParseIntPipe) id: number) {
-    return this.service.confirmDocumentRenew(id);
+  confirmDocumentRenew(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: ConfirmRenewalDto,
+    @Req() req,
+  ) {
+    return this.service.confirmDocumentRenew(id, dto, req.user);
   }
 
   @UploadImageInterceptor("paymentImage")
@@ -409,11 +447,12 @@ export class DocumentController {
     @Param("id", ParseIntPipe) id: number,
     @UploadedFile() file: Express.Multer.File,
     @Body() body: any,
+    @Req() req,
   ) {
     if (file) {
       body.paidImage = "uploads/" + file.filename;
     }
-    return this.service.updateDocument(id, body);
+    return this.service.updateDocument(id, body, req.user);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -423,25 +462,29 @@ export class DocumentController {
       { name: "idImage", maxCount: 1 },
       { name: "carLicence", maxCount: 1 },
       { name: "driveLicence", maxCount: 1 },
+      // Health documents: company papers and per-member photos (index matches healthInfo.members).
+      { name: "companyCommercialRegister", maxCount: 1 },
+      { name: "companyTaxRegister", maxCount: 1 },
+      ...Array.from({ length: MAX_EDITABLE_MEMBERS }, (_, i) => [
+        { name: `memberImage_${i}`, maxCount: 1 },
+        { name: `memberIdImage_${i}`, maxCount: 1 },
+      ]).flat(),
     ],
     "documents",
   )
   async updateInfo(
     @Param("id", ParseIntPipe) id: number,
+    @Req() req,
     @Body("data", ParseDocumentDataPipe) dto: UpdateDocumentDto, // <-- 'data'
     @UploadedFiles()
-    files: {
-      idImage?: Express.Multer.File[];
-      carLicence?: Express.Multer.File[];
-      driveLicence?: Express.Multer.File[];
-    },
+    files: Record<string, Express.Multer.File[] | undefined>,
   ) {
-    return this.service.updateDocumentInfo(id, dto, files);
+    return this.service.updateDocumentInfo(id, dto, req.user, files);
   }
 
   @UseGuards(JwtAuthGuard)
   @Delete(":id")
-  async remove(@Param("id", ParseIntPipe) id: number) {
-    return this.service.deleteDocument(id);
+  async remove(@Param("id", ParseIntPipe) id: number, @Req() req) {
+    return this.service.deleteDocument(id, req.user);
   }
 }

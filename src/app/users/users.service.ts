@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
@@ -17,7 +18,35 @@ import { sendWelcomeMessage } from "../auth/helper/sendMessages";
 export class UsersService {
   constructor(private prisma: PrismaService) {}
 
+  private async currentActor(actor: LoggedInUserType) {
+    if (!actor || !Number.isSafeInteger(actor.id))
+      throw new UnauthorizedException();
+    const current = await this.prisma.user.findUnique({
+      where: { id: actor.id },
+      select: {
+        id: true,
+        role: true,
+        active: true,
+        deleted: true,
+        createdByPartnerId: true,
+      },
+    });
+    if (!current || !current.active || current.deleted)
+      throw new UnauthorizedException();
+    return current;
+  }
+
   async createUser(dto: CreateUserDto, loggedInUser: LoggedInUserType) {
+    const actor = await this.currentActor(loggedInUser);
+    const allowed =
+      actor.role === UserRole.ADMIN ||
+      (actor.role === UserRole.PARTNER &&
+        [UserRole.CLIENT, UserRole.SALES].includes(dto.role as any)) ||
+      (actor.role === UserRole.SALES && dto.role === UserRole.CLIENT);
+    if (!allowed)
+      throw new ForbiddenException(
+        "You cannot create an account with this role",
+      );
     const phone = dto.phone;
 
     const email = dto.email.toLowerCase();
@@ -52,7 +81,11 @@ export class UsersService {
         email: dto.email,
         gender: dto.gender,
         createdByPartnerId:
-          loggedInUser.role === "PARTNER" ? loggedInUser.id : undefined,
+          actor.role === "PARTNER"
+            ? actor.id
+            : actor.role === "SALES"
+              ? actor.createdByPartnerId
+              : undefined,
       },
     });
 
@@ -71,7 +104,7 @@ export class UsersService {
       });
     }
 
-    if (loggedInUser.role === "PARTNER" || loggedInUser.role === "ADMIN") {
+    if (actor.role === "PARTNER" || actor.role === "ADMIN") {
       await sendWelcomeMessage(user.phone, user.phone, dto.password);
     }
 
@@ -180,18 +213,41 @@ export class UsersService {
     return returnedUser;
   }
 
-  async updateUser(id: number, data: UpdateUserDto) {
+  async updateUser(
+    id: number,
+    data: UpdateUserDto,
+    loggedInUser: LoggedInUserType,
+  ) {
+    const actor = await this.currentActor(loggedInUser);
     const checkUser = await this.prisma.user.findUnique({
       where: {
         id: id,
       },
       select: {
         id: true,
+        role: true,
+        createdByPartnerId: true,
       },
     });
 
     if (!checkUser) {
       throw new NotFoundException("user not found");
+    }
+
+    if (actor.role !== UserRole.ADMIN) {
+      const ownAccount = actor.id === id;
+      const managedAccount =
+        actor.role === UserRole.PARTNER &&
+        checkUser.createdByPartnerId === actor.id &&
+        (checkUser.role === UserRole.CLIENT ||
+          checkUser.role === UserRole.SALES);
+      if (!ownAccount && !managedAccount)
+        throw new ForbiddenException("You cannot edit this account");
+      if (data.role !== undefined && data.role !== checkUser.role) {
+        throw new ForbiddenException(
+          "Only administrators can change account roles",
+        );
+      }
     }
 
     if (data.phone) {

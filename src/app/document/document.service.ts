@@ -2,6 +2,8 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Logger,
+  ForbiddenException,
 } from "@nestjs/common";
 import { PrismaService } from "src/prisma/prisma.service";
 import {
@@ -15,6 +17,8 @@ import {
   updateDocument,
   UpdateRefundDto,
   UpdateRenewDto,
+  REFUND_STATUSES,
+  RefundStatus,
 } from "./document.dto";
 import { InsuranceTypeEnum, Prisma } from "@prisma/client";
 import { NotificationService } from "../notification/notification.service";
@@ -24,12 +28,91 @@ import { confirmDoc, confirmRefund } from "../lib/confirm_doc";
 import { UpdateDocumentDto } from "./update-document.dto";
 import { promises as fs } from "fs";
 import { join } from "path";
+import { PaymentsService } from "../payments/payments.service";
+import { ConfirmRenewalDto } from "./document.dto";
+
+/** Lifecycle filter used by the dashboard documents list. */
+export const DOCUMENT_STATUSES = [
+  "awaiting_approval",
+  "awaiting_payment",
+  "active",
+  "expiring",
+  "expired",
+] as const;
+export type DocumentStatus = (typeof DOCUMENT_STATUSES)[number];
+const EXPIRING_DAYS = 30;
+
+function documentStatusWhere(
+  status: DocumentStatus,
+  now: Date,
+): Prisma.InsuranceDocumentWhereInput {
+  const soon = new Date(now.getTime() + EXPIRING_DAYS * 86400000);
+  switch (status) {
+    case "awaiting_approval":
+      return { confirmed: false, paid: false };
+    case "awaiting_payment":
+      return { confirmed: true, paid: false };
+    case "active":
+      // Excludes "expiring" so the five statuses never overlap.
+      return { paid: true, OR: [{ endDate: null }, { endDate: { gt: soon } }] };
+    case "expiring":
+      return { paid: true, endDate: { gte: now, lte: soon } };
+    case "expired":
+      return { paid: true, endDate: { lt: now } };
+  }
+}
+
+export const RENEWAL_STATUSES = [
+  "awaiting_approval",
+  "awaiting_payment",
+  "paid",
+] as const;
+export type RenewalStatus = (typeof RENEWAL_STATUSES)[number];
+
+function renewalStatusWhere(
+  status: RenewalStatus,
+): Prisma.InsuranceDocumentRenewWhereInput {
+  if (status === "awaiting_approval") return { confirmed: false, paid: false };
+  if (status === "awaiting_payment") return { confirmed: true, paid: false };
+  return { paid: true };
+}
+
+/** Which documents a user may list: admins all, partners/sales their own, clients their own. */
+function documentScope(
+  actor: LoggedInUserType,
+  userId?: number,
+): Prisma.InsuranceDocumentWhereInput {
+  switch (actor.role) {
+    case "ADMIN":
+      return userId ? { userId } : {};
+    case "PARTNER":
+      return { partnerId: actor.id };
+    case "SALES":
+      return { salesId: actor.id };
+    default:
+      return { userId: actor.id };
+  }
+}
+
+/** Customer name, phone or document number. */
+function documentSearch(search: string): Prisma.InsuranceDocumentWhereInput {
+  return {
+    OR: [
+      { user: { name: { contains: search, mode: "insensitive" } } },
+      { user: { phone: { contains: search } } },
+      { documentNumber: { contains: search, mode: "insensitive" } },
+    ],
+  };
+}
+
 @Injectable()
 export class DocumentService {
+  private readonly logger = new Logger(DocumentService.name);
   constructor(
     private prisma: PrismaService,
     private notificationsService: NotificationService,
     private emailService: EmailService,
+    private payments: PaymentsService,
   ) {}
   // turns a multer file into the stored relative path
   private filePath(file?: Express.Multer.File): string | undefined {
@@ -459,13 +542,17 @@ export class DocumentService {
       partnerId?: number;
       confirmed?: boolean;
       insuranceType?: InsuranceTypeEnum;
+      search?: string;
+      status?: DocumentStatus;
     },
     loggedInUser: LoggedInUserType,
   ) {
-    const page = Number(query.page) || 1;
-    const size = Number(query.size) || 10;
+    const page = Math.max(1, Number(query.page) || 1);
+    const size = Math.min(100, Math.max(1, Number(query.size) || 10));
+    const now = new Date();
+    const search = query.search?.trim().slice(0, 100);
 
-    const where: Prisma.InsuranceDocumentWhereInput = {
+    const base: Prisma.InsuranceDocumentWhereInput = {
       companyId: query.companyId,
       planId: query.planId,
       confirmed: query.confirmed,
@@ -478,9 +565,22 @@ export class DocumentService {
             ? query.partnerId
             : undefined,
       salesId: loggedInUser.role === "SALES" ? loggedInUser.id : undefined,
+      ...(search
+        ? {
+            OR: [
+              { user: { name: { contains: search, mode: "insensitive" } } },
+              { user: { phone: { contains: search } } },
+              { documentNumber: { contains: search, mode: "insensitive" } },
+              ...(/^\d{1,9}$/.test(search) ? [{ id: Number(search) }] : []),
+            ],
+          }
+        : {}),
     };
+    const where: Prisma.InsuranceDocumentWhereInput = query.status
+      ? { AND: [base, documentStatusWhere(query.status, now)] }
+      : base;
 
-    const [data, total] = await this.prisma.$transaction([
+    const [data, total, ...counts] = await this.prisma.$transaction([
       this.prisma.insuranceDocument.findMany({
         where,
         skip: (page - 1) * size,
@@ -489,6 +589,12 @@ export class DocumentService {
         select: documentSelect,
       }),
       this.prisma.insuranceDocument.count({ where }),
+      // Per-status counts for the current filters (ignoring the status filter itself).
+      ...DOCUMENT_STATUSES.map((status) =>
+        this.prisma.insuranceDocument.count({
+          where: { AND: [base, documentStatusWhere(status, now)] },
+        }),
+      ),
     ]);
 
     return {
@@ -497,10 +603,14 @@ export class DocumentService {
       page,
       size,
       totalPages: Math.ceil(total / size),
+      counts: Object.fromEntries(
+        DOCUMENT_STATUSES.map((status, i) => [status, counts[i]]),
+      ) as Record<DocumentStatus, number>,
     };
   }
 
-  async getOne(id: number) {
+  async getOne(id: number, actor: LoggedInUserType) {
+    await this.payments.assertDocumentAccess(id, actor);
     const document = await this.prisma.insuranceDocument.findUnique({
       where: { id },
       select: documentSelect,
@@ -513,7 +623,10 @@ export class DocumentService {
     return document;
   }
 
-  async getOneByDocumentNumber(documentNumber: string) {
+  async getOneByDocumentNumber(
+    documentNumber: string,
+    actor: LoggedInUserType,
+  ) {
     const document = await this.prisma.insuranceDocument.findFirst({
       where: { documentNumber },
       select: documentSelect,
@@ -523,6 +636,7 @@ export class DocumentService {
       throw new NotFoundException("Document not found");
     }
 
+    await this.payments.assertDocumentAccess(document.id, actor);
     return document;
   }
 
@@ -533,6 +647,7 @@ export class DocumentService {
       | createLifeDocumentDto
       | createHealthDocumentDto
       | CreateGroupHealthDocDto,
+    actor: LoggedInUserType,
   ) {
     const document = await this.prisma.insuranceDocument.findUnique({
       where: { id },
@@ -551,21 +666,27 @@ export class DocumentService {
 
     switch (document.insuranceType) {
       case "CAR":
-        return this.updateCarDocument(id, data as createCarDocumentDto);
+        return this.updateCarDocument(id, data as createCarDocumentDto, actor);
 
       case "LIFE":
-        return this.updateLifeDocument(id, data as createLifeDocumentDto);
+        return this.updateLifeDocument(
+          id,
+          data as createLifeDocumentDto,
+          actor,
+        );
 
       case "HEALTH":
         if (document.healthInfo?.type === "INDIVIDUAL") {
           return this.updateIndividualHealthDocument(
             id,
             data as createHealthDocumentDto,
+            actor,
           );
         } else {
           return this.updateGroupHealthDocument(
             id,
             data as CreateGroupHealthDocDto,
+            actor,
           );
         }
 
@@ -574,116 +695,130 @@ export class DocumentService {
     }
   }
 
-  async updateCarDocument(id: number, data: createCarDocumentDto) {
-    // const rule = await this.prisma.carRules.findUnique({
-    //   where: { id: data.ruleId },
-    // });
+  async updateCarDocument(
+    id: number,
+    data: createCarDocumentDto,
+    actor: LoggedInUserType,
+  ) {
+    return this.payments.editUnapprovedDocument(id, actor, async (tx) => {
+      // const rule = await tx.carRules.findUnique({
+      //   where: { id: data.ruleId },
+      // });
 
-    // if (!rule) throw new NotFoundException("Rule not found");
+      // if (!rule) throw new NotFoundException("Rule not found");
 
-    await this.prisma.insuranceDocument.update({
-      where: { id },
-      data: {
-        paidKey: data.paidKey,
-        paid: data.paidKey || data.paidImage ? true : false,
-        paidImage: data.paidImage,
-      },
-    });
+      await tx.insuranceDocument.update({
+        where: { id },
+        data: {
+          paidKey: data.paidKey,
+          paidImage: data.paidImage,
+        },
+      });
 
-    return this.prisma.insuranceDocumentCarInfo.update({
-      where: { insuranceDocumentId: id },
-      data: {
-        // price: data.price,
-        // finalPrice: (data.price * rule.persitage) / 100,
-        // ruleId: data.ruleId,
-        // carYearId: data.carYearId,
+      return tx.insuranceDocumentCarInfo.update({
+        where: { insuranceDocumentId: id },
+        data: {
+          // price: data.price,
+          // finalPrice: (data.price * rule.persitage) / 100,
+          // ruleId: data.ruleId,
+          // carYearId: data.carYearId,
 
-        ...(data.idFile && { idImage: data.idFile }),
-        ...(data.carLicenseFile && { carLicence: data.carLicenseFile }),
-        ...(data.driveLicenseFile && { driveLicence: data.driveLicenseFile }),
-      },
+          ...(data.idFile && { idImage: data.idFile }),
+          ...(data.carLicenseFile && { carLicence: data.carLicenseFile }),
+          ...(data.driveLicenseFile && { driveLicence: data.driveLicenseFile }),
+        },
+      });
     });
   }
 
-  async updateLifeDocument(id: number, data: createLifeDocumentDto) {
-    // const rule = await this.prisma.lifeRules.findUnique({
-    //   where: { id: data.ruleId },
-    // });
+  async updateLifeDocument(
+    id: number,
+    data: createLifeDocumentDto,
+    actor: LoggedInUserType,
+  ) {
+    return this.payments.editUnapprovedDocument(id, actor, async (tx) => {
+      // const rule = await tx.lifeRules.findUnique({
+      //   where: { id: data.ruleId },
+      // });
 
-    // if (!rule) throw new NotFoundException("Rule not found");
+      // if (!rule) throw new NotFoundException("Rule not found");
 
-    await this.prisma.insuranceDocument.update({
-      where: { id },
-      data: {
-        paidKey: data.paidKey,
-        paid: data.paidKey || data.paidImage ? true : false,
-        paidImage: data.paidImage,
-      },
-    });
+      await tx.insuranceDocument.update({
+        where: { id },
+        data: {
+          paidKey: data.paidKey,
+          paidImage: data.paidImage,
+        },
+      });
 
-    return this.prisma.insuranceDocumentLifeInfo.update({
-      where: { insuranceDocumentId: id },
-      data: {
-        // price: data.price,
-        // finalPrice: (data.price * rule.persitage) / 100,
-        // ruleId: data.ruleId,
+      return tx.insuranceDocumentLifeInfo.update({
+        where: { insuranceDocumentId: id },
+        data: {
+          // price: data.price,
+          // finalPrice: (data.price * rule.persitage) / 100,
+          // ruleId: data.ruleId,
 
-        ...(data.idFile && { idImage: data.idFile }),
-      },
+          ...(data.idFile && { idImage: data.idFile }),
+        },
+      });
     });
   }
 
   async updateIndividualHealthDocument(
     id: number,
     data: createHealthDocumentDto,
+    actor: LoggedInUserType,
   ) {
-    // const rule = await this.prisma.healthRules.findUnique({
-    //   where: { id: data.ruleId },
-    // });
+    return this.payments.editUnapprovedDocument(id, actor, async (tx) => {
+      // const rule = await tx.healthRules.findUnique({
+      //   where: { id: data.ruleId },
+      // });
 
-    // if (!rule) throw new NotFoundException("Rule not found");
+      // if (!rule) throw new NotFoundException("Rule not found");
 
-    await this.prisma.insuranceDocument.update({
-      where: { id },
-      data: {
-        paidKey: data.paidKey,
-        paid: data.paidKey || data.paidImage ? true : false,
-        paidImage: data.paidImage,
-      },
-    });
+      await tx.insuranceDocument.update({
+        where: { id },
+        data: {
+          paidKey: data.paidKey,
+          paidImage: data.paidImage,
+        },
+      });
 
-    const healthInfo = await this.prisma.insuranceDocumentHealthInfo.findUnique(
-      {
+      const healthInfo = await tx.insuranceDocumentHealthInfo.findUnique({
         where: { insuranceDocumentId: id },
         include: { members: true },
-      },
-    );
+      });
 
-    const memberId = healthInfo.members[0].id;
+      const memberId = healthInfo.members[0].id;
 
-    await this.prisma.member.update({
-      where: { id: memberId },
-      data: {
-        age: data.age,
-        gender: data.gender,
-        // price: rule.price,
-        // ruleId: rule.id,
+      await tx.member.update({
+        where: { id: memberId },
+        data: {
+          age: data.age,
+          gender: data.gender,
+          // price: rule.price,
+          // ruleId: rule.id,
 
-        ...(data.avatar && { image: data.avatar }),
-        ...(data.idFile && { idImage: data.idFile }),
-      },
-    });
+          ...(data.avatar && { image: data.avatar }),
+          ...(data.idFile && { idImage: data.idFile }),
+        },
+      });
 
-    return this.prisma.insuranceDocumentHealthInfo.update({
-      where: { insuranceDocumentId: id },
-      data: {
-        // totalPrice: rule.price,
-      },
+      return tx.insuranceDocumentHealthInfo.update({
+        where: { insuranceDocumentId: id },
+        data: {
+          // totalPrice: rule.price,
+        },
+      });
     });
   }
 
-  async updateGroupHealthDocument(id: number, data: CreateGroupHealthDocDto) {
-    return this.prisma.$transaction(async (tx) => {
+  async updateGroupHealthDocument(
+    id: number,
+    data: CreateGroupHealthDocDto,
+    actor: LoggedInUserType,
+  ) {
+    return this.payments.editUnapprovedDocument(id, actor, async (tx) => {
       const healthInfo = await tx.insuranceDocumentHealthInfo.findUnique({
         where: { insuranceDocumentId: id },
       });
@@ -692,11 +827,10 @@ export class DocumentService {
         throw new NotFoundException("Health info not found");
       }
 
-      await this.prisma.insuranceDocument.update({
+      await tx.insuranceDocument.update({
         where: { id },
         data: {
           paidKey: data.paidKey,
-          paid: data.paidKey || data.paidImage ? true : false,
           paidImage: data.paidImage,
         },
       });
@@ -753,7 +887,8 @@ export class DocumentService {
     });
   }
 
-  async createRenew(dto: CreateRenewDto) {
+  async createRenew(dto: CreateRenewDto, actor: LoggedInUserType) {
+    await this.payments.assertDocumentAccess(dto.documentId, actor);
     const document = await this.prisma.insuranceDocument.findUnique({
       where: { id: dto.documentId },
     });
@@ -770,103 +905,66 @@ export class DocumentService {
     });
   }
 
-  async confirmDocument(id: number, dto: updateDocument) {
-    const startDate = new Date(dto.startDate);
-    const endDate = new Date(dto.endDate);
-    const value = +dto.value;
-    const document = await this.prisma.insuranceDocument.update({
-      where: { id },
-      data: {
-        confirmed: true,
-        startDate: new Date(dto.startDate),
-        endDate: new Date(dto.endDate),
-        documentNumber: dto.documentNumber,
-      },
-      select: {
-        id: true,
-        user: true,
-        userId: true,
-        documentNumber: true,
-        company: {
-          select: {
-            paymentType: true,
-            paymentLink: true,
-            bankName: true,
-            accountNumber: true,
-          },
-        },
-      },
-    });
+  async confirmDocument(
+    id: number,
+    dto: updateDocument,
+    actor: LoggedInUserType,
+  ) {
+    const { document, changed } = await this.payments.approveDocument(
+      id,
+      dto,
+      actor,
+    );
+    if (!changed) return document;
+
+    const paymentPage = this.payments.paymentPage(id);
 
     await this.notificationsService.sendNotification({
-      title: `تأكيد الوثيقه`,
-      content: `تم تأكيد الوثيقه الخاص بك رقم الوثيقه ${document.documentNumber}`,
+      title: "تأكيد الوثيقة",
+      content: `تمت الموافقة على الوثيقة ${document.documentNumber}. يرجى إتمام الدفع من التطبيق.`,
       userId: document.userId,
     });
 
-    const paymentMessage = this.buildPaymentMessageAr(document.company);
-
     await confirmDoc(document.user.phone, {
       documentNumber: document.documentNumber || "",
-      startDate: startDate.toDateString() || "",
-      endDate: endDate.toDateString() || "",
-      value: value.toLocaleString() || "",
-      payment: paymentMessage,
+      startDate: document.startDate.toDateString(),
+      endDate: document.endDate.toDateString(),
+      value: (document.approvedAmountCents / 100).toFixed(2),
+      payment: paymentPage
+        ? `يرجى إتمام الدفع عبر الرابط التالي: ${paymentPage}`
+        : "يرجى فتح الوثيقة في التطبيق والضغط على دفع.",
     });
-
     return document;
   }
 
-  async confirmDocumentRenew(id: number) {
-    const renewRequest = await this.prisma.insuranceDocumentRenew.findUnique({
-      where: { id },
-    });
-
-    if (!renewRequest) {
-      throw new NotFoundException("Document not found");
+  async confirmDocumentRenew(
+    id: number,
+    dto: ConfirmRenewalDto,
+    actor: LoggedInUserType,
+  ) {
+    const result = await this.payments.approveRenewal(id, dto, actor);
+    if (result.changed) {
+      await this.notificationsService.sendNotification({
+        title: "الموافقة على طلب التجديد",
+        content: `تمت الموافقة على تجديد الوثيقة ${result.document.documentNumber}. يرجى إتمام الدفع لتفعيل التجديد.`,
+        userId: result.document.userId,
+      });
     }
-
-    const startDate = new Date();
-
-    const endDate = new Date(startDate);
-    endDate.setFullYear(endDate.getFullYear() + 1);
-
-    const updated = await this.prisma.insuranceDocumentRenew.update({
-      where: { id },
-      data: {
-        confirmed: true,
-        insuranceDocument: {
-          update: {
-            startDate,
-            endDate,
-          },
-        },
-      },
-      include: {
-        insuranceDocument: true,
-      },
-    });
-    await this.notificationsService.sendNotification({
-      title: `تجديد الوثيقه`,
-      content: `تم تجديد الوثيقه الخاص بك رقم الوثيقه ${updated.insuranceDocument.documentNumber}`,
-      userId: updated.insuranceDocument.userId,
-    });
-    return { message: "success" };
+    return result.renewal;
   }
 
-  async updateRenew(id: number, dto: UpdateRenewDto) {
+  async updateRenew(id: number, dto: UpdateRenewDto, actor: LoggedInUserType) {
+    const target = await this.payments.targetForRenewal(id);
+    await this.payments.assertDocumentAccess(target.documentId, actor);
+    // Evidence only; neither approval nor payment status can be changed here.
     return this.prisma.insuranceDocumentRenew.update({
       where: { id },
-      data: {
-        confirmed: dto.confirmed,
-        paidKey: dto.paidKey,
-        paid: dto.paidKey || dto.paidImage ? true : undefined,
-        paidImage: dto.paidImage,
-      },
+      data: { paidKey: dto.paidKey, paidImage: dto.paidImage },
     });
   }
 
-  async createRefund(dto: CreateRefundDto) {
+  async createRefund(dto: CreateRefundDto, actor: LoggedInUserType) {
+    await this.payments.assertDocumentAccess(dto.documentId, actor);
     const document = await this.prisma.insuranceDocument.findUnique({
       where: { id: dto.documentId },
       include: {
@@ -908,77 +1006,126 @@ export class DocumentService {
     });
   }
 
-  async updateRefund(id: number, dto: UpdateRefundDto) {
+  private async isActiveAdmin(userId: number) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, active: true, deleted: true },
+    });
+    return !!user && user.role === "ADMIN" && user.active && !user.deleted;
+  }
+
+  async updateRefund(
+    id: number,
+    dto: UpdateRefundDto,
+    actor: LoggedInUserType,
+  ) {
     const refund = await this.prisma.refund.findUnique({
-      where: {
-        id,
-      },
+      where: { id },
       select: {
+        status: true,
         insuranceDocument: {
           select: {
+            id: true,
             documentNumber: true,
-            user: {
-              select: {
-                id: true,
-                phone: true,
-              },
-            },
+            user: { select: { id: true, phone: true } },
           },
         },
       },
     });
+    if (!refund) throw new NotFoundException("طلب التعويض غير موجود");
 
-    await this.notificationsService.sendNotification({
-      title: "تحديث طلب التعويض",
-      content: `${dto.status} - ${dto.description}`,
-      userId: refund.insuranceDocument.user.id,
-    });
-    const statusAr = {
-      processing: "تحت المعالجة",
-      confirmed: "تم الموافقة علي التعويض",
-      canceled: "تم الرفض",
-    };
+    const admin = await this.isActiveAdmin(actor.id);
+    // Claims without a document can only be managed by admins.
+    if (!refund.insuranceDocument && !admin)
+      throw new NotFoundException("طلب التعويض غير موجود");
+    if (!admin && refund.insuranceDocument) {
+      // Owners (and their partner/sales) may only replace their own files or description.
+      await this.payments.assertDocumentAccess(
+        refund.insuranceDocument.id,
+        actor,
+      );
+      if (dto.status !== undefined || dto.adminNote !== undefined)
+        throw new ForbiddenException("Only admins can change a claim status");
+    }
 
-    await confirmRefund(refund.insuranceDocument.user.phone, {
-      documentNumber: refund.insuranceDocument.documentNumber || "",
-      status: statusAr[dto.status] || dto.status,
-      notes: dto.description || "لا يوجد",
-    });
-
-    return this.prisma.refund.update({
+    const note = dto.adminNote?.trim();
+    const updated = await this.prisma.refund.update({
       where: { id },
       data: {
-        status: dto.status,
-        description: dto.description,
-
+        ...(admin && dto.status ? { status: dto.status } : {}),
+        ...(admin && dto.adminNote !== undefined
+          ? { adminNote: note || null }
+          : {}),
+        ...(dto.description !== undefined && { description: dto.description }),
         ...(dto.idImage && { idImage: dto.idImage }),
         ...(dto.carLicence && { carLicence: dto.carLicence }),
         ...(dto.driveLicence && { driveLicence: dto.driveLicence }),
       },
     });
+
+    // Tell the customer after the change is saved; a delivery failure must not undo it.
+    if (admin && refund.insuranceDocument && (dto.status || note)) {
+      const statusAr: Record<string, string> = {
+        processing: "تحت المعالجة",
+        confirmed: "تمت الموافقة على التعويض",
+        canceled: "تم الرفض",
+      };
+      const status = statusAr[updated.status] ?? updated.status;
+      const number = refund.insuranceDocument.documentNumber || "";
+      try {
+        await this.notificationsService.sendNotification({
+          title: "تحديث طلب التعويض",
+          content: `حالة طلب التعويض${number ? ` للوثيقة ${number}` : ""}: ${status}${note ? `\n${note}` : ""}`,
+          userId: refund.insuranceDocument.user.id,
+        });
+        await confirmRefund(refund.insuranceDocument.user.phone, {
+          documentNumber: number,
+          status,
+          notes: note || "لا يوجد",
+        });
+      } catch {
+        this.logger.warn(`Refund ${id}: customer notification failed`);
+      }
+    }
+    return updated;
   }
 
-  async getAllRenewRequests(query: {
-    page?: number;
-    size?: number;
-    userId?: number;
-    documentId?: number;
-    confirmed?: boolean;
-    paid?: boolean;
-  }) {
-    const page = Number(query.page) || 1;
-    const size = Number(query.size) || 10;
+  async getAllRenewRequests(
+    query: {
+      page?: number;
+      size?: number;
+      userId?: number;
+      documentId?: number;
+      confirmed?: boolean;
+      paid?: boolean;
+      search?: string;
+      status?: RenewalStatus;
+    },
+    actor: LoggedInUserType,
+  ) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const size = Math.min(100, Math.max(1, Number(query.size) || 10));
+    const search = query.search?.trim().slice(0, 100);
 
-    const where: Prisma.InsuranceDocumentRenewWhereInput = {
+    const base: Prisma.InsuranceDocumentRenewWhereInput = {
       insuranceDocumentId: query.documentId,
       confirmed: query.confirmed,
       paid: query.paid,
-      insuranceDocument: {
-        userId: query.userId,
-      },
+      insuranceDocument: documentScope(actor, query.userId),
+      ...(search
+        ? {
+            OR: [
+              { insuranceDocument: documentSearch(search) },
+              ...(/^\d{1,9}$/.test(search) ? [{ id: Number(search) }] : []),
+            ],
+          }
+        : {}),
     };
+    const where: Prisma.InsuranceDocumentRenewWhereInput = query.status
+      ? { AND: [base, renewalStatusWhere(query.status)] }
+      : base;
 
-    const [data, total] = await this.prisma.$transaction([
+    const [data, total, ...counts] = await this.prisma.$transaction([
       this.prisma.insuranceDocumentRenew.findMany({
         where,
         skip: (page - 1) * size,
@@ -988,6 +1135,11 @@ export class DocumentService {
           id: true,
           confirmed: true,
           paid: true,
+          approvedAmountCents: true,
+          currency: true,
+          paidAt: true,
+          approvedStartDate: true,
+          approvedEndDate: true,
           paidKey: true,
           paidImage: true,
           createdAt: true,
@@ -998,8 +1150,12 @@ export class DocumentService {
       }),
 
       this.prisma.insuranceDocumentRenew.count({ where }),
+      ...RENEWAL_STATUSES.map((status) =>
+        this.prisma.insuranceDocumentRenew.count({
+          where: { AND: [base, renewalStatusWhere(status)] },
+        }),
+      ),
     ]);
-    console.log(data);
 
     return {
       data,
@@ -1007,28 +1163,45 @@ export class DocumentService {
       page,
       size,
       totalPages: Math.ceil(total / size),
+      counts: Object.fromEntries(
+        RENEWAL_STATUSES.map((status, i) => [status, counts[i]]),
+      ) as Record<RenewalStatus, number>,
     };
   }
 
-  async getAllRefundRequests(query: {
-    page?: number;
-    size?: number;
-    userId?: number;
-    documentId?: number;
-    status?: string;
-  }) {
-    const page = Number(query.page) || 1;
-    const size = Number(query.size) || 10;
+  async getAllRefundRequests(
+    query: {
+      page?: number;
+      size?: number;
+      userId?: number;
+      documentId?: number;
+      status?: RefundStatus;
+      search?: string;
+    },
+    actor: LoggedInUserType,
+  ) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const size = Math.min(100, Math.max(1, Number(query.size) || 10));
+    const search = query.search?.trim().slice(0, 100);
 
-    const where: Prisma.RefundWhereInput = {
+    const base: Prisma.RefundWhereInput = {
       insuranceDocumentId: query.documentId,
-      status: query.status,
-      insuranceDocument: {
-        userId: query.userId,
-      },
+      insuranceDocument: documentScope(actor, query.userId),
+      ...(search
+        ? {
+            OR: [
+              { insuranceDocument: documentSearch(search) },
+              { carNumber: { contains: search, mode: "insensitive" } },
+              ...(/^\d{1,9}$/.test(search) ? [{ id: Number(search) }] : []),
+            ],
+          }
+        : {}),
     };
+    const where: Prisma.RefundWhereInput = query.status
+      ? { AND: [base, { status: query.status }] }
+      : base;
 
-    const [data, total] = await this.prisma.$transaction([
+    const [data, total, ...counts] = await this.prisma.$transaction([
       this.prisma.refund.findMany({
         where,
         skip: (page - 1) * size,
@@ -1043,6 +1216,8 @@ export class DocumentService {
           carLicence: true,
           driveLicence: true,
           description: true,
+          adminNote: true,
+          updatedAt: true,
           insuranceDocument: {
             select: documentSelect,
           },
@@ -1050,6 +1225,9 @@ export class DocumentService {
       }),
 
       this.prisma.refund.count({ where }),
+      ...REFUND_STATUSES.map((status) =>
+        this.prisma.refund.count({ where: { AND: [base, { status }] } }),
+      ),
     ]);
 
     return {
@@ -1058,17 +1236,17 @@ export class DocumentService {
       page,
       size,
       totalPages: Math.ceil(total / size),
+      counts: Object.fromEntries(
+        REFUND_STATUSES.map((status, i) => [status, counts[i]]),
+      ) as Record<RefundStatus, number>,
     };
   }
 
   async updateDocumentInfo(
     id: number,
     dto: UpdateDocumentDto,
-    files?: {
-      idImage?: Express.Multer.File[];
-      carLicence?: Express.Multer.File[];
-      driveLicence?: Express.Multer.File[];
-    },
+    actor: LoggedInUserType,
+    files?: Record<string, Express.Multer.File[] | undefined>,
   ) {
     const existing = await this.prisma.insuranceDocument.findUnique({
       where: { id },
@@ -1094,6 +1272,21 @@ export class DocumentService {
       if (existing.insuranceType === "LIFE" && idImage) {
         dto.lifeInfo = { ...dto.lifeInfo, idImage };
       }
+
+      const companyCommercialRegister = this.filePath(
+        files.companyCommercialRegister?.[0],
+      );
+      const companyTaxRegister = this.filePath(files.companyTaxRegister?.[0]);
+      if (
+        existing.insuranceType === "HEALTH" &&
+        (companyCommercialRegister || companyTaxRegister)
+      ) {
+        dto.healthInfo = {
+          ...dto.healthInfo,
+          ...(companyCommercialRegister && { companyCommercialRegister }),
+          ...(companyTaxRegister && { companyTaxRegister }),
+        };
+      }
     }
 
     // 2. Build the base document update (only fields that were sent)
@@ -1101,8 +1294,6 @@ export class DocumentService {
 
     if (dto.startDate !== undefined) data.startDate = new Date(dto.startDate);
     if (dto.endDate !== undefined) data.endDate = new Date(dto.endDate);
-    if (dto.confirmed !== undefined) data.confirmed = dto.confirmed;
-    if (dto.paid !== undefined) data.paid = dto.paid;
     if (dto.paidKey !== undefined) data.paidKey = dto.paidKey;
     if (dto.documentNumber !== undefined)
       data.documentNumber = dto.documentNumber;
@@ -1121,12 +1312,6 @@ export class DocumentService {
       data.healthInfo = { update: healthFields };
     }
 
-    // build a reusable list, e.g. up to 20 members
-    const memberFileFields = Array.from({ length: 20 }, (_, i) => [
-      { name: `memberImage_${i}`, maxCount: 1 },
-      { name: `memberIdImage_${i}`, maxCount: 1 },
-    ]).flat();
-
     if (existing.insuranceType === "HEALTH" && dto.healthInfo?.members) {
       dto.healthInfo.members = dto.healthInfo.members.map((member, i) => {
         const image = this.filePath(files?.[`memberImage_${i}`]?.[0]);
@@ -1140,7 +1325,7 @@ export class DocumentService {
     }
 
     // 4. Run document (+ its info) update and member updates in one transaction
-    return this.prisma.$transaction(async (tx) => {
+    return this.payments.editUnapprovedDocument(id, actor, async (tx) => {
       const document = await tx.insuranceDocument.update({
         where: { id },
         data,
@@ -1190,7 +1375,7 @@ export class DocumentService {
     });
   }
 
-  async deleteDocument(id: number) {
+  async deleteDocument(id: number, actor: LoggedInUserType) {
     const existing = await this.prisma.insuranceDocument.findUnique({
       where: { id },
       select: {
@@ -1220,7 +1405,9 @@ export class DocumentService {
     }
 
     // delete the row — cascade removes carInfo/lifeInfo/healthInfo/members
-    await this.prisma.insuranceDocument.delete({ where: { id } });
+    await this.payments.editUnapprovedDocument(id, actor, (tx) =>
+      tx.insuranceDocument.delete({ where: { id } }),
+    );
 
     // clean up uploaded files from disk (optional but recommended)
     const paths: (string | null | undefined)[] = [

@@ -294,32 +294,36 @@ model CarRuleGroup {
 }
 
 model InsuranceDocument {
-  id             Int                          @id @default(autoincrement())
-  insuranceType  InsuranceTypeEnum
-  startDate      DateTime?
-  endDate        DateTime?
-  confirmed      Boolean                      @default(false)
-  paid           Boolean                      @default(false)
-  paidKey        String?
-  paidImage      String?
-  documentNumber String?
-  userId         Int
-  partnerId      Int?
-  salesId        Int?
-  planId         Int
-  companyId      Int
-  createdAt      DateTime                     @default(now())
-  updatedAt      DateTime                     @updatedAt
-  company        InsuranceCompany             @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  plan           InsurancePlan                @relation(fields: [planId], references: [id], onDelete: Cascade)
-  user           User                         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  carInfo        InsuranceDocumentCarInfo?
-  healthInfo     InsuranceDocumentHealthInfo?
-  lifeInfo       InsuranceDocumentLifeInfo?
-  renewRequests  InsuranceDocumentRenew[]
-  refunds        Refund[]
-  offer          Offers?                      @relation(fields: [offerId], references: [id], onDelete: Cascade)
-  offerId        Int?
+  id                  Int                          @id @default(autoincrement())
+  insuranceType       InsuranceTypeEnum
+  startDate           DateTime?
+  endDate             DateTime?
+  confirmed           Boolean                      @default(false)
+  paid                Boolean                      @default(false)
+  paidKey             String?
+  paidImage           String?
+  documentNumber      String?
+  userId              Int
+  partnerId           Int?
+  salesId             Int?
+  planId              Int
+  companyId           Int
+  createdAt           DateTime                     @default(now())
+  updatedAt           DateTime                     @updatedAt
+  company             InsuranceCompany             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  plan                InsurancePlan                @relation(fields: [planId], references: [id], onDelete: Cascade)
+  user                User                         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  carInfo             InsuranceDocumentCarInfo?
+  healthInfo          InsuranceDocumentHealthInfo?
+  lifeInfo            InsuranceDocumentLifeInfo?
+  renewRequests       InsuranceDocumentRenew[]
+  approvedAmountCents Int?
+  currency            String                       @default("EGP")
+  paidAt              DateTime?
+  payments            Payment[]
+  refunds             Refund[]
+  offer               Offers?                      @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  offerId             Int?
 
   @@index([userId, companyId])
 }
@@ -330,6 +334,13 @@ model InsuranceDocumentRenew {
   paid      Boolean @default(false)
   paidKey   String?
   paidImage String?
+
+  approvedAmountCents Int?
+  currency            String    @default("EGP")
+  approvedStartDate   DateTime?
+  approvedEndDate     DateTime?
+  paidAt              DateTime?
+  payments            Payment[]
 
   createdAt           DateTime           @default(now())
   updatedAt           DateTime           @updatedAt
@@ -398,7 +409,10 @@ model Refund {
   idImage      String
   carLicence   String
   driveLicence String
+  // Written by the customer when filing the claim.
   description  String
+  // Latest message from the admin to the customer (kept separate from the claim description).
+  adminNote    String?
 
   insuranceDocument   InsuranceDocument? @relation(fields: [insuranceDocumentId], references: [id])
   insuranceDocumentId Int?
@@ -433,4 +447,102 @@ model DiscountCard {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+enum FlashPaymentStatus {
+  CREATING
+  PENDING
+  SUCCEEDED
+  CANCELED
+  REVIEW
+}
+
+enum FlashEventState {
+  RECEIVED
+  PROCESSED
+  REJECTED
+}
+
+enum PaymentProvider {
+  FLASH
+  UPG
+}
+
+model Payment {
+  id                String                  @id @default(uuid())
+  documentId        Int
+  renewalId         Int?
+  targetKey         String
+  // Nullable only after provider-confirmed cancellation; prevents parallel checkouts.
+  activeKey         String?                 @unique
+  amountCents       Int
+  currency          String                  @default("EGP")
+  // Payment gateway that owns this checkout. Existing rows are Flash checkouts.
+  provider          PaymentProvider         @default(FLASH)
+  // Flash: integration ID. UPG: "merchantId:terminalId".
+  integrationId     String
+  apiBaseUrl        String
+  status            FlashPaymentStatus      @default(CREATING)
+  cancelRequestedAt DateTime?
+  providerStatus    String?
+  flashOrderId      String?                 @unique
+  paymentLink       String?
+  // UPG: SystemReference / TxnId returned by GenerateQR, and the ISO QR payload to display.
+  providerReference String?
+  providerTxnId     String?
+  qrCode            String?
+  networkReference  String?
+  paidThrough       String?
+  expiresAt         DateTime?
+  paidAt            DateTime?
+  lastError         String?
+  reviewReason      String?
+  leaseToken        String?
+  leaseUntil        DateTime?
+  nextCheckAt       DateTime                @default(now())
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+  document          InsuranceDocument       @relation(fields: [documentId], references: [id], onDelete: Restrict)
+  renewal           InsuranceDocumentRenew? @relation(fields: [renewalId], references: [id], onDelete: Restrict)
+  events            FlashPaymentEvent[]
+  upgEvents         UpgPaymentEvent[]
+
+  @@unique([provider, providerReference])
+  @@index([targetKey, createdAt])
+  @@index([status, nextCheckAt])
+}
+
+model FlashPaymentEvent {
+  id            String          @id @default(uuid())
+  eventHash     String          @unique
+  paymentId     String
+  transactionId String
+  status        String
+  payload       Json
+  state         FlashEventState @default(RECEIVED)
+  lastError     String?
+  receivedAt    DateTime        @default(now())
+  processedAt   DateTime?
+  payment       Payment         @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([state, receivedAt])
+}
+
+// UPG notifications (Integration Guide §2.5). They only trigger a CheckTxnStatus lookup;
+// settlement is never decided from the notification body alone.
+model UpgPaymentEvent {
+  id              String          @id @default(uuid())
+  eventHash       String          @unique
+  paymentId       String?
+  systemReference String?
+  txnType         Int?
+  payload         Json
+  state           FlashEventState @default(RECEIVED)
+  lastError       String?
+  receivedAt      DateTime        @default(now())
+  processedAt     DateTime?
+  payment         Payment?        @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([state, receivedAt])
+  @@index([paymentId])
 }

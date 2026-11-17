@@ -35,6 +35,12 @@ export class AuthService {
   }
 
   async signup(dto: SignupDto) {
+    // Public registration must never grant document/payment approval authority.
+    if (dto.role !== UserRole.CLIENT && dto.role !== UserRole.PARTNER) {
+      throw new ForbiddenException(
+        "This role requires an administrator invitation",
+      );
+    }
     const phone = dto.phone;
 
     const email = dto.email.toLowerCase();

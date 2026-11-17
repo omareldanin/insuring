@@ -1,6 +1,8 @@
 import { InsuranceHealthTypeEnum, UserGender } from "@prisma/client";
 import {
   IsArray,
+  IsDateString,
+  Matches,
   IsBoolean,
   IsEnum,
   IsInt,
@@ -8,6 +10,8 @@ import {
   IsOptional,
   IsString,
   Min,
+  IsIn,
+  MaxLength,
 } from "class-validator";
 
 export const documentSelect = {
@@ -17,6 +21,9 @@ export const documentSelect = {
   endDate: true,
   confirmed: true,
   paid: true,
+  approvedAmountCents: true,
+  currency: true,
+  paidAt: true,
   paidImage: true,
   paidKey: true,
   documentNumber: true,
@@ -268,14 +275,6 @@ export class CreateRenewDto {
 
 export class UpdateRenewDto {
   @IsOptional()
-  @IsBoolean()
-  confirmed?: boolean;
-
-  @IsOptional()
-  @IsBoolean()
-  paid?: boolean;
-
-  @IsOptional()
   @IsString()
   paidKey?: string;
 
@@ -299,10 +298,20 @@ export class CreateRefundDto {
   driveLicence?: string;
 }
 
+export const REFUND_STATUSES = ["processing", "confirmed", "canceled"] as const;
+export type RefundStatus = (typeof REFUND_STATUSES)[number];
+
 export class UpdateRefundDto {
+  /** Admin only. */
+  @IsOptional()
+  @IsIn(REFUND_STATUSES)
+  status?: RefundStatus;
+
+  /** Admin only: message to the customer. Does not overwrite the claim description. */
   @IsOptional()
   @IsString()
-  status?: string;
+  @MaxLength(1000)
+  adminNote?: string;
 
   @IsOptional()
   @IsString()
@@ -321,21 +330,20 @@ export class UpdateRefundDto {
   driveLicence?: string;
 }
 
-export class updateDocument {
-  @IsString()
-  documentNumber: string;
-
-  @IsString()
+export class ConfirmRenewalDto {
+  @IsDateString()
   startDate: string;
 
-  @IsString()
+  @IsDateString()
   endDate: string;
 
-  @IsOptional()
   @IsString()
-  link: string;
-
-  @IsOptional()
-  @IsString()
+  @Matches(/^\d+(\.\d{1,2})?$/)
   value: string;
+}
+
+export class updateDocument extends ConfirmRenewalDto {
+  @IsString()
+  @IsNotEmpty()
+  documentNumber: string;
 }

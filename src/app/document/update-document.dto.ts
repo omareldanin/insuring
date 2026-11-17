@@ -58,8 +58,6 @@ class UpdateHealthInfoDto {
 export class UpdateDocumentDto {
   @IsOptional() @IsDateString() startDate?: string;
   @IsOptional() @IsDateString() endDate?: string;
-  @IsOptional() @IsBoolean() confirmed?: boolean;
-  @IsOptional() @IsBoolean() paid?: boolean;
   @IsOptional() @IsString() paidKey?: string;
   @IsOptional() @IsString() documentNumber?: string;
 

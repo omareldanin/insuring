@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  ForbiddenException,
 } from "@nestjs/common";
 import { PrismaService } from "src/prisma/prisma.service";
 import {
@@ -258,6 +259,12 @@ export class CompanyService {
   }
 
   async getStatistics(loggedInUser: LoggedInUserType) {
+    // Dashboard totals: admins see everything, partners only their own data.
+    if (!["ADMIN", "PARTNER"].includes(loggedInUser.role))
+      throw new ForbiddenException();
+    const partnerId =
+      loggedInUser.role === "PARTNER" ? Number(loggedInUser.id) : null;
+
     const totalUsers = await this.prisma.user.count({
       where: {
         role: "CLIENT",
@@ -351,6 +358,67 @@ export class CompanyService {
       documents: documentsSalesMap.get(company.id) || 0,
     }));
 
+    // Premiums collected through the app (documents + renewals), all time and per month (Cairo time).
+    const [paidDocuments, paidRenewals, monthlyRows] = await Promise.all([
+      this.prisma.insuranceDocument.aggregate({
+        _sum: { approvedAmountCents: true },
+        where: { paid: true, partnerId: partnerId ?? undefined },
+      }),
+      this.prisma.insuranceDocumentRenew.aggregate({
+        _sum: { approvedAmountCents: true },
+        where: {
+          paid: true,
+          insuranceDocument: partnerId ? { partnerId } : undefined,
+        },
+      }),
+      this.prisma.$queryRaw<
+        Array<{ month: string; documents: number; collectedCents: bigint }>
+      >`
+        WITH months AS (
+          SELECT generate_series(
+            date_trunc('month', now() AT TIME ZONE 'Africa/Cairo') - interval '5 months',
+            date_trunc('month', now() AT TIME ZONE 'Africa/Cairo'),
+            interval '1 month'
+          ) AS month
+        ),
+        docs AS (
+          SELECT date_trunc('month', "createdAt" AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') AS month,
+                 count(*)::int AS documents
+          FROM "InsuranceDocument"
+          WHERE ${partnerId}::int IS NULL OR "partnerId" = ${partnerId}::int
+          GROUP BY 1
+        ),
+        paid AS (
+          SELECT date_trunc('month', p."paidAt" AT TIME ZONE 'UTC' AT TIME ZONE 'Africa/Cairo') AS month,
+                 sum(p.amount)::bigint AS collected
+          FROM (
+            SELECT d."paidAt", d."approvedAmountCents" AS amount
+            FROM "InsuranceDocument" d
+            WHERE d.paid AND d."paidAt" IS NOT NULL AND d."approvedAmountCents" IS NOT NULL
+              AND (${partnerId}::int IS NULL OR d."partnerId" = ${partnerId}::int)
+            UNION ALL
+            SELECT r."paidAt", r."approvedAmountCents"
+            FROM "InsuranceDocumentRenew" r
+            JOIN "InsuranceDocument" d ON d.id = r."insuranceDocumentId"
+            WHERE r.paid AND r."paidAt" IS NOT NULL AND r."approvedAmountCents" IS NOT NULL
+              AND (${partnerId}::int IS NULL OR d."partnerId" = ${partnerId}::int)
+          ) p
+          GROUP BY 1
+        )
+        SELECT to_char(m.month, 'YYYY-MM') AS month,
+               coalesce(d.documents, 0)::int AS documents,
+               coalesce(p.collected, 0)::bigint AS "collectedCents"
+        FROM months m
+        LEFT JOIN docs d ON d.month = m.month
+        LEFT JOIN paid p ON p.month = m.month
+        ORDER BY m.month`,
+    ]);
+    const monthly = monthlyRows.map((row) => ({
+      month: row.month,
+      documents: Number(row.documents),
+      collectedCents: Number(row.collectedCents),
+    }));
+
     return {
       totalUsers,
       totalPartners,
@@ -360,6 +428,11 @@ export class CompanyService {
       totalNotConfirmed,
       companiesChart:
         loggedInUser.role === "PARTNER" ? salesChart : companiesChart,
+      collectedCents:
+        (paidDocuments._sum.approvedAmountCents ?? 0) +
+        (paidRenewals._sum.approvedAmountCents ?? 0),
+      collectedThisMonthCents: monthly.at(-1)?.collectedCents ?? 0,
+      monthly,
     };
   }
 }
