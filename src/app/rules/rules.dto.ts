@@ -1,4 +1,5 @@
 import {
+  ArrayMaxSize,
   ArrayNotEmpty,
   IsArray,
   IsEnum,
@@ -7,6 +8,8 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  Length,
+  Max,
   Min,
   ValidateNested,
 } from "class-validator";
@@ -17,7 +20,13 @@ import {
   CompanyTypeEnum,
   CarTypeEnum,
 } from "@prisma/client";
-import { Type } from "class-transformer";
+import { Transform, Type } from "class-transformer";
+
+const MAX_AGE = 150;
+const MAX_VALUE = 2_000_000_000;
+const MAX_ROWS = 200;
+const trim = ({ value }: { value: unknown }) =>
+  typeof value === "string" ? value.trim() : value;
 
 export class GetOffersDto {
   @IsInt()
@@ -80,9 +89,13 @@ class HealthRuleItemDto {
   id?: number; // 👈 if exists → update
 
   @IsInt()
+  @Min(0)
+  @Max(MAX_AGE)
   from: number;
 
   @IsInt()
+  @Min(0)
+  @Max(MAX_AGE)
   to: number;
 
   @IsEnum(UserGender)
@@ -107,6 +120,8 @@ class HealthRuleItemDto {
 
 export class CreateHealthRulesDto {
   @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(MAX_ROWS)
   @ValidateNested({ each: true })
   @Type(() => HealthRuleItemDto)
   rules: HealthRuleItemDto[];
@@ -118,9 +133,13 @@ class LifeRuleItemDto {
   id?: number;
 
   @IsInt()
+  @Min(0)
+  @Max(MAX_AGE)
   from: number;
 
   @IsInt()
+  @Min(0)
+  @Max(MAX_AGE)
   to: number;
 
   @IsEnum(UserGender)
@@ -132,7 +151,9 @@ class LifeRuleItemDto {
   @IsNumber()
   persitage: number;
 
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(100)
   years: number;
 
   @IsInt()
@@ -148,6 +169,8 @@ class LifeRuleItemDto {
 
 export class CreateLifeRulesDto {
   @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(MAX_ROWS)
   @ValidateNested({ each: true })
   @Type(() => LifeRuleItemDto)
   rules: LifeRuleItemDto[];
@@ -171,15 +194,19 @@ export class CarGroupItemDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(100)
   @IsInt({ each: true })
   years: number[];
 }
 
 export class CarGroupDto {
+  @Transform(trim)
   @IsString()
+  @Length(1, 60)
   groupName: string;
 
   @IsArray()
+  @ArrayMaxSize(500)
   @ValidateNested({ each: true })
   @Type(() => CarGroupItemDto)
   cars: CarGroupItemDto[];
@@ -189,7 +216,8 @@ export class CreateCarRuleDto {
   @IsEnum(CarRuleType)
   ruleType: CarRuleType;
 
-  @IsInt()
+  // CarRules.persitage is a Float: 2.25% is a valid rate.
+  @IsNumber()
   persitage: number;
 
   @IsEnum(InsuranceTypeEnum)
@@ -206,10 +234,14 @@ export class CreateCarRuleDto {
 
   @IsOptional()
   @IsInt()
+  @Min(0)
+  @Max(MAX_VALUE)
   from: number;
 
   @IsOptional()
   @IsInt()
+  @Min(0)
+  @Max(MAX_VALUE)
   to: number;
 
   @IsOptional()
@@ -217,6 +249,56 @@ export class CreateCarRuleDto {
   @ValidateNested({ each: true })
   @Type(() => CarGroupDto)
   groups: CarGroupDto[];
+}
+
+class CarRangeItemDto {
+  @IsOptional()
+  @IsInt()
+  id?: number;
+
+  @IsInt()
+  @Min(0)
+  @Max(MAX_VALUE)
+  from: number;
+
+  @IsInt()
+  @Min(0)
+  @Max(MAX_VALUE)
+  to: number;
+
+  @IsNumber()
+  persitage: number;
+
+  @IsEnum(CarTypeEnum)
+  type: CarTypeEnum;
+
+  @IsInt()
+  planId: number;
+
+  @IsInt()
+  insuranceCompanyId: number;
+}
+
+/** Several car value ranges saved together (new rows and edits). */
+export class CreateCarRangesDto {
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(MAX_ROWS)
+  @ValidateNested({ each: true })
+  @Type(() => CarRangeItemDto)
+  rules: CarRangeItemDto[];
+}
+
+export class UpdateCarGroupDto {
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @Length(1, 60)
+  groupName?: string;
+
+  @IsOptional()
+  @IsNumber()
+  persitage?: number;
 }
 
 export class GetCarOffersDto {

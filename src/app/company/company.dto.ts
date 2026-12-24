@@ -1,12 +1,15 @@
 import {
   IsArray,
+  IsBoolean,
   IsEmail,
   IsEnum,
   IsOptional,
   IsString,
+  MaxLength,
   ValidateNested,
-  ValidateIf,
 } from "class-validator";
+import { Transform } from "class-transformer";
+import { formBool } from "src/middlewares/form-bool";
 import {
   CompanyTypeEnum,
   InsuranceTypeEnum,
@@ -39,24 +42,57 @@ export class CreateCompanyDto {
   @IsEnum(InsuranceTypeEnum, { each: true })
   insuranceTypes: InsuranceTypeEnum[];
 
-  // -------- Payment method --------
+  // -------- Payment methods (any combination; the customer chooses) --------
+  /** Older dashboard versions send a single method. Ignored when the fields below are sent. */
   @IsOptional()
   @IsEnum(PaymentType)
   paymentType?: PaymentType;
 
-  // required when paymentType = PAYMENT_LINK
-  @ValidateIf((o) => o.paymentType === PaymentType.PAYMENT_LINK)
+  /** Company payment page. The customer pays there and sends proof. */
+  @IsOptional()
   @IsString()
+  @MaxLength(500)
   paymentLink?: string;
 
-  // required when paymentType = BANK_ACCOUNT
-  @ValidateIf((o) => o.paymentType === PaymentType.BANK_ACCOUNT)
+  /** Bank account for transfers. The customer transfers and sends proof. */
+  @IsOptional()
   @IsString()
+  @MaxLength(120)
   bankName?: string;
 
-  @ValidateIf((o) => o.paymentType === PaymentType.BANK_ACCOUNT)
+  @IsOptional()
   @IsString()
+  @MaxLength(60)
   accountNumber?: string;
+
+  // -------- The company's own UPG account (QR / wallet payments settle there) --------
+  /** Multipart sends strings: "true" / "false". Absent = leave the UPG settings unchanged. */
+  @IsOptional()
+  @Transform(formBool)
+  @IsBoolean()
+  upgEnabled?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(18)
+  upgMerchantId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(8)
+  upgTerminalId?: string;
+
+  /** Hex secret from the bank. Write-only: empty keeps the stored key. Never returned. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  upgSecretKey?: string;
+
+  /** Optional separate key for notifications. Empty keeps the stored one. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(512)
+  upgNotificationKey?: string;
 
   // -------- Plans --------
   @IsOptional()

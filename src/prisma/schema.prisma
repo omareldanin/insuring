@@ -165,11 +165,20 @@ model InsuranceCompany {
   companyType    CompanyTypeEnum
   insuranceTypes InsuranceTypeEnum[]
 
-  // Payment method
+  // Payment methods. A company can offer several; the customer chooses.
+  // paymentType is kept for older app versions (first manual method available).
   paymentType   PaymentType?
   paymentLink   String?
   bankName      String?
   accountNumber String?
+
+  // The company's own UPG merchant account: QR and wallet payments settle there.
+  upgEnabled         Boolean @default(false)
+  upgMerchantId      String?
+  upgTerminalId      String?
+  // AES-256-GCM encrypted with PAYMENT_SECRETS_KEY. Omitted from every query by default.
+  upgSecretKey       String?
+  upgNotificationKey String?
 
   createdAt          DateTime            @default(now())
   updatedAt          DateTime            @updatedAt
@@ -325,6 +334,12 @@ model InsuranceDocument {
   offer               Offers?                      @relation(fields: [offerId], references: [id], onDelete: Cascade)
   offerId             Int?
 
+  // The issued policy PDF (optional), kept outside the public uploads folder.
+  // The customer can download it once the document is paid.
+  policyFile          String?
+  policyFileName      String?
+  policyFileAt        DateTime?
+
   @@index([userId, companyId])
 }
 
@@ -346,6 +361,11 @@ model InsuranceDocumentRenew {
   updatedAt           DateTime           @updatedAt
   insuranceDocument   InsuranceDocument? @relation(fields: [insuranceDocumentId], references: [id])
   insuranceDocumentId Int?
+
+  // The renewed policy PDF (optional); downloadable once the renewal is paid.
+  policyFile          String?
+  policyFileName      String?
+  policyFileAt        DateTime?
 }
 
 model InsuranceDocumentCarInfo {
@@ -466,6 +486,9 @@ enum FlashEventState {
 enum PaymentProvider {
   FLASH
   UPG
+  // Manual: the customer pays the company's link or bank account, then sends proof for review.
+  PAYMENT_LINK
+  BANK_TRANSFER
 }
 
 model Payment {
@@ -493,6 +516,13 @@ model Payment {
   qrCode            String?
   networkReference  String?
   paidThrough       String?
+  // Manual payments: proof sent by the customer and the admin's decision.
+  proofImage        String?
+  proofReference    String?
+  submittedAt       DateTime?
+  reviewedAt        DateTime?
+  reviewedById      Int?
+  rejectionReason   String?
   expiresAt         DateTime?
   paidAt            DateTime?
   lastError         String?

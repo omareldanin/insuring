@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -9,6 +10,8 @@ import {
   Post,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UploadedFile,
   UploadedFiles,
   UseGuards,
@@ -46,13 +49,20 @@ import { InsuranceTypeEnum } from "@prisma/client";
 import { NoFilesInterceptor } from "@nestjs/platform-express";
 import { UpdateDocumentDto } from "./update-document.dto";
 import { ParseDocumentDataPipe } from "./parse-json-body.pipe";
+import { PolicyFileService } from "./policy-file.service";
+import { assertPdf, PolicyFileInterceptor, removePolicyFile } from "./policy-files";
+import { createReadStream } from "fs";
+import type { Response } from "express";
 
 /** Member photo slots accepted by PATCH /document/update/:id. */
 const MAX_EDITABLE_MEMBERS = 20;
 
 @Controller("document")
 export class DocumentController {
-  constructor(private readonly service: DocumentService) {}
+  constructor(
+    private readonly service: DocumentService,
+    private readonly policyFiles: PolicyFileService,
+  ) {}
 
   private parseMembers(
     body: any,
@@ -420,24 +430,123 @@ export class DocumentController {
     return this.service.getOne(id, req.user);
   }
 
+  /** JSON as before, or multipart with an optional "policyFile" PDF. */
   @UseGuards(JwtAuthGuard)
   @Patch("confirm/:id")
-  confirmDocument(
+  @PolicyFileInterceptor()
+  async confirmDocument(
     @Param("id", ParseIntPipe) id: number,
     @Body() body: updateDocument,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @Req() req,
   ) {
-    return this.service.confirmDocument(id, body, req.user);
+    let document: Awaited<ReturnType<DocumentService["confirmDocument"]>>;
+    try {
+      // Check the PDF before approving, so a bad file never leaves a half-done approval.
+      if (file) await assertPdf(file);
+      document = await this.service.confirmDocument(id, body, req.user);
+    } catch (error) {
+      await removePolicyFile(file?.filename);
+      throw error;
+    }
+    if (!file) return document;
+    const policy = await this.policyFiles.attach("document", id, file, req.user, { notify: false });
+    return { ...document, ...policy };
+  }
+
+  /** JSON as before, or multipart with an optional "policyFile" PDF. */
+  @UseGuards(JwtAuthGuard)
+  @Patch("renew/confirm/:id")
+  @PolicyFileInterceptor()
+  async confirmDocumentRenew(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: ConfirmRenewalDto,
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Req() req,
+  ) {
+    let renewal: Awaited<ReturnType<DocumentService["confirmDocumentRenew"]>>;
+    try {
+      // Check the PDF before approving, so a bad file never leaves a half-done approval.
+      if (file) await assertPdf(file);
+      renewal = await this.service.confirmDocumentRenew(id, dto, req.user);
+    } catch (error) {
+      await removePolicyFile(file?.filename);
+      throw error;
+    }
+    if (!file) return renewal;
+    const policy = await this.policyFiles.attach("renewal", id, file, req.user, { notify: false });
+    return { ...renewal, ...policy };
+  }
+
+  /* ---------- issued policy PDF ---------- */
+
+  /** Upload or replace the policy PDF (admins). The customer is told if it is already paid. */
+  @UseGuards(JwtAuthGuard)
+  @Post(":id/policy-file")
+  @PolicyFileInterceptor()
+  uploadPolicyFile(
+    @Param("id", ParseIntPipe) id: number,
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Req() req,
+  ) {
+    if (!file)
+      throw new BadRequestException({ message: "Choose a PDF file", code: "POLICY_FILE_REQUIRED" });
+    return this.policyFiles.attach("document", id, file, req.user, { notify: true });
   }
 
   @UseGuards(JwtAuthGuard)
-  @Patch("renew/confirm/:id")
-  confirmDocumentRenew(
+  @Delete(":id/policy-file")
+  removePolicyFile(@Param("id", ParseIntPipe) id: number, @Req() req) {
+    return this.policyFiles.remove("document", id, req.user);
+  }
+
+  /** A 10-minute link to open the PDF (customers: once paid). */
+  @UseGuards(JwtAuthGuard)
+  @Get(":id/policy-file/link")
+  policyFileLink(@Param("id", ParseIntPipe) id: number, @Req() req) {
+    return this.policyFiles.link("document", id, req.user);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post("renew/:id/policy-file")
+  @PolicyFileInterceptor()
+  uploadRenewalPolicyFile(
     @Param("id", ParseIntPipe) id: number,
-    @Body() dto: ConfirmRenewalDto,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @Req() req,
   ) {
-    return this.service.confirmDocumentRenew(id, dto, req.user);
+    if (!file)
+      throw new BadRequestException({ message: "Choose a PDF file", code: "POLICY_FILE_REQUIRED" });
+    return this.policyFiles.attach("renewal", id, file, req.user, { notify: true });
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Delete("renew/:id/policy-file")
+  removeRenewalPolicyFile(@Param("id", ParseIntPipe) id: number, @Req() req) {
+    return this.policyFiles.remove("renewal", id, req.user);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get("renew/:id/policy-file/link")
+  renewalPolicyFileLink(@Param("id", ParseIntPipe) id: number, @Req() req) {
+    return this.policyFiles.link("renewal", id, req.user);
+  }
+
+  /** Opened from a signed link (no login: the link itself is the permission, for 10 minutes). */
+  @Get("files/policy/:token")
+  async openPolicyFile(
+    @Param("token") token: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const { path, name } = await this.policyFiles.open(token);
+    res.set({
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `inline; filename="policy.pdf"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    });
+    return new StreamableFile(createReadStream(path));
   }
 
   @UploadImageInterceptor("paymentImage")

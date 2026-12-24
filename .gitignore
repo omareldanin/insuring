@@ -398,3 +398,6 @@ Temporary Items
 dist
 .webpack
 .serverless/**/*.zip
+
+# Issued policy PDFs (personal data, served only through signed links)
+private-uploads/

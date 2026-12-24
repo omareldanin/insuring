@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { UpgConfig } from "./upg.config";
+import { UpgConfig, UpgMerchant } from "./upg.config";
 import { record, upgDateTime, upgSecureHash } from "./payment-utils";
 
 export class UpgApiError extends Error {
@@ -42,27 +42,30 @@ const text = (value: unknown, max: number) =>
  */
 @Injectable()
 export class UpgService {
-  private lastStamp = 0;
+  private readonly lastStamp = new Map<string, number>();
   constructor(private readonly config: UpgConfig) {}
 
-  /** DateTimeLocalTrxn must be unique per terminal; keep it strictly increasing within this process. */
-  private signed() {
+  /** DateTimeLocalTrxn must be unique per terminal; keep it strictly increasing per terminal within this process. */
+  private signed(merchant: UpgMerchant) {
     const cfg = this.config.settings;
     const step = cfg.dateTimeFormat === "YYYYMMDDHHMMSS" ? 1000 : 10;
-    const now = Math.max(Date.now(), this.lastStamp + step);
-    this.lastStamp = now;
+    const now = Math.max(
+      Date.now(),
+      (this.lastStamp.get(merchant.identity) ?? 0) + step,
+    );
+    this.lastStamp.set(merchant.identity, now);
     const DateTimeLocalTrxn = upgDateTime(now, cfg.dateTimeFormat);
     return {
-      MerchantId: cfg.merchantId,
-      TerminalId: cfg.terminalId,
+      MerchantId: merchant.merchantId,
+      TerminalId: merchant.terminalId,
       DateTimeLocalTrxn,
       SecureHash: upgSecureHash(
         {
           DateTimeLocalTrxn,
-          MerchantId: cfg.merchantId,
-          TerminalId: cfg.terminalId,
+          MerchantId: merchant.merchantId,
+          TerminalId: merchant.terminalId,
         },
-        cfg.secretKey,
+        merchant.secretKey,
       ),
     };
   }
@@ -89,7 +92,10 @@ export class UpgService {
     return json;
   }
 
-  async generateQr(input: { paymentId: string; amountCents: number }) {
+  async generateQr(
+    merchant: UpgMerchant,
+    input: { paymentId: string; amountCents: number },
+  ) {
     const cfg = this.config.settings;
     const body = await this.post(`${cfg.baseUrl}/GenerateQR`, {
       AmountTrxn: input.amountCents,
@@ -98,7 +104,7 @@ export class UpgService {
       TahweelQR: cfg.tahweelQr,
       mVisaQR: cfg.mVisaQr,
       Validity: String(cfg.validityMinutes),
-      ...this.signed(),
+      ...this.signed(merchant),
     });
     if (body.Success !== true) throw new UpgApiError(502, "QR_REJECTED");
     const systemReference = reference(body.SystemReference);
@@ -118,12 +124,15 @@ export class UpgService {
     } satisfies UpgQr;
   }
 
-  async checkStatus(systemReference: string): Promise<UpgTxnStatus> {
+  async checkStatus(
+    merchant: UpgMerchant,
+    systemReference: string,
+  ): Promise<UpgTxnStatus> {
     const cfg = this.config.settings;
     const body = await this.post(`${cfg.baseUrl}/CheckTxnStatus`, {
       SystemReference: Number(systemReference),
       MerchantReference: "",
-      ...this.signed(),
+      ...this.signed(merchant),
     });
     if (body.Success !== true) throw new UpgApiError(502, "STATUS_REJECTED");
     return {
@@ -140,13 +149,16 @@ export class UpgService {
   }
 
   /** Tahweel only (§2.3.3). Re-uses the generated QR so no second payable transaction is created. */
-  async requestToPay(input: {
+  async requestToPay(
+    merchant: UpgMerchant,
+    input: {
     paymentId: string;
     systemReference: string;
     txnId: string;
     qrCode: string;
     mobileNumber: string;
-  }) {
+    },
+  ) {
     const cfg = this.config.settings;
     const body = await this.post(cfg.requestToPayUrl, {
       SystemReference: Number(input.systemReference),
@@ -154,7 +166,7 @@ export class UpgService {
       ISOQR: input.qrCode,
       MobileNumber: input.mobileNumber,
       MerchantReference: input.paymentId,
-      ...this.signed(),
+      ...this.signed(merchant),
     });
     if (body.Success !== true) throw new UpgApiError(502, "R2P_REJECTED");
     const returned = reference(body.SystemReference);

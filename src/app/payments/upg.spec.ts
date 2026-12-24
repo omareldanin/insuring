@@ -6,10 +6,14 @@ import {
   upgSecureHash,
   verifyUpgNotification,
 } from "./payment-utils";
-import { UpgConfig } from "./upg.config";
+import { companyUpgMerchant, UpgConfig, UpgMerchant } from "./upg.config";
 import { UpgApiError, UpgService } from "./upg.service";
 import { PaymentsService } from "./payments.service";
 import { FlashConfig } from "./flash.config";
+import { decryptSecret, encryptSecret } from "./payment-secrets";
+
+// Test-only key for the encrypted company secrets.
+process.env.PAYMENT_SECRETS_KEY = "ab".repeat(32);
 
 // Keys and expected values below are the worked examples from the UPG Integration Guide appendices.
 const APPENDIX_C_KEY =
@@ -108,18 +112,25 @@ describe("UPG secure hash (Integration Guide appendices)", () => {
 
 const settings = {
   baseUrl: "https://upg.test/cube/paylink.svc/api",
-  merchantId: "11000000025",
-  terminalId: "800022",
-  identity: "11000000025:800022",
-  secretKey: upgHexKey(APPENDIX_C_KEY)!,
-  notificationKey: upgHexKey(APPENDIX_C_KEY)!,
   validityMinutes: 30,
   dateTimeFormat: "YYMMDDHHMMSSmm" as const,
   tahweelQr: true,
   mVisaQr: false,
   requestToPayUrl: "https://upg.test/cube/paylink.svc/api/RequestToPay",
 };
-const upgConfig = { enabled: true, settings } as unknown as UpgConfig;
+/** The insurance company's own UPG account (stored encrypted on the company). */
+const merchant: UpgMerchant = {
+  merchantId: "11000000025",
+  terminalId: "800022",
+  identity: "11000000025:800022",
+  secretKey: upgHexKey(APPENDIX_C_KEY)!,
+  notificationKey: upgHexKey(APPENDIX_C_KEY)!,
+};
+const upgConfig = {
+  enabled: true,
+  settings,
+  platformMerchant: null,
+} as unknown as UpgConfig;
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
 
@@ -150,7 +161,7 @@ describe("UPG HTTP adapter", () => {
               MerchantId: "11000000025",
               TerminalId: "800022",
             },
-            settings.secretKey,
+            merchant.secretKey,
           ),
         );
         return json({
@@ -162,7 +173,7 @@ describe("UPG HTTP adapter", () => {
         });
       });
     await expect(
-      new UpgService(upgConfig).generateQr({
+      new UpgService(upgConfig).generateQr(merchant, {
         paymentId: "pay-1",
         amountCents: 125050,
       }),
@@ -181,7 +192,7 @@ describe("UPG HTTP adapter", () => {
       return json({ Success: true, IsPaid: false, AmountTrxn: 0 });
     });
     const service = new UpgService(upgConfig);
-    await Promise.all([1, 2, 3].map(() => service.checkStatus("5")));
+    await Promise.all([1, 2, 3].map(() => service.checkStatus(merchant, "5")));
     expect(new Set(stamps).size).toBe(3);
   });
 
@@ -202,7 +213,7 @@ describe("UPG HTTP adapter", () => {
       .mockResolvedValueOnce(json({ Success: false, Message: "x" }))
       .mockResolvedValueOnce(json({}, 500));
     const service = new UpgService(upgConfig);
-    await expect(service.checkStatus("111031")).resolves.toEqual({
+    await expect(service.checkStatus(merchant, "111031")).resolves.toEqual({
       isPaid: true,
       systemReference: "111031",
       merchantReference: "pay-1",
@@ -210,10 +221,10 @@ describe("UPG HTTP adapter", () => {
       paidThrough: "Tahweel",
       networkReference: "0dce86bb-06b4-4d25-9def-c92c8ff97f78",
     });
-    await expect(service.checkStatus("111031")).rejects.toBeInstanceOf(
-      UpgApiError,
-    );
-    await expect(service.checkStatus("111031")).rejects.toMatchObject({
+    await expect(
+      service.checkStatus(merchant, "111031"),
+    ).rejects.toBeInstanceOf(UpgApiError);
+    await expect(service.checkStatus(merchant, "111031")).rejects.toMatchObject({
       code: "HTTP_ERROR",
     });
   });
@@ -230,16 +241,32 @@ describe("UPG HTTP adapter", () => {
   });
 });
 
+/** Company 3 has its own UPG account, a payment link and a bank account. */
+const companyRow = (overrides: Record<string, unknown> = {}) => ({
+  id: 3,
+  paymentLink: "https://pay.example.com/insurance",
+  bankName: "CIB",
+  accountNumber: "100012345678",
+  upgEnabled: true,
+  upgMerchantId: merchant.merchantId,
+  upgTerminalId: merchant.terminalId,
+  upgSecretKey: encryptSecret(APPENDIX_C_KEY),
+  upgNotificationKey: null,
+  ...overrides,
+});
+
 /** Minimal in-memory Prisma double for the UPG settlement paths. */
-function fakePrisma(approvedAmountCents = 125050) {
+function fakePrisma(approvedAmountCents = 125050, company = companyRow()) {
   const db = {
     payments: new Map<string, any>(),
+    companies: new Map<number, any>([[3, company]]),
     docs: new Map<number, any>([
       [
         1,
         {
           id: 1,
           userId: 7,
+          companyId: 3,
           partnerId: null,
           salesId: null,
           documentNumber: "INS-1",
@@ -268,20 +295,38 @@ function fakePrisma(approvedAmountCents = 125050) {
     $queryRaw: async () => [{ id: 1 }],
     $transaction: async (fn: any) => fn(client),
     user: {
-      findUnique: async () => ({
-        id: 7,
-        role: "CLIENT",
+      // User 1 is an admin; 7 is the policy owner.
+      findUnique: async ({ where }: any) => ({
+        id: where.id,
+        role: where.id === 1 ? "ADMIN" : "CLIENT",
         active: true,
         deleted: false,
       }),
     },
+    insuranceCompany: {
+      findUnique: async ({ where }: any) => db.companies.get(where.id) ?? null,
+      findMany: async ({ where }: any) =>
+        [...db.companies.values()].filter((c) => matches(c, where)),
+    },
     payment: {
-      findUnique: async ({ where }: any) =>
-        where.id
+      findUnique: async ({ where, include }: any) => {
+        const row = where.id
           ? (db.payments.get(where.id) ?? null)
           : ([...db.payments.values()].find(
               (p) => p.activeKey === where.activeKey,
-            ) ?? null),
+            ) ?? null);
+        // Admin detail reads relations the double does not model.
+        return row && include
+          ? {
+              ...row,
+              document: db.docs.get(row.documentId),
+              renewal: null,
+              events: [],
+              upgEvents: [],
+              _count: { events: 0, upgEvents: 0 },
+            }
+          : row;
+      },
       findUniqueOrThrow: async ({ where }: any) => {
         const row = db.payments.get(where.id);
         if (!row) throw new Error("not found");
@@ -302,6 +347,9 @@ function fakePrisma(approvedAmountCents = 125050) {
           leaseUntil: null,
           expiresAt: null,
           paymentLink: null,
+          proofImage: null,
+          proofReference: null,
+          rejectionReason: null,
           ...data,
         };
         db.payments.set(row.id, row);
@@ -541,7 +589,7 @@ describe("UPG checkout and settlement", () => {
         MerchantId: "11000000025",
         TerminalId: "800022",
       },
-      settings.notificationKey,
+      merchant.notificationKey,
     );
     await expect(service.upgNotification(body)).resolves.toEqual({
       Message: "Approved",
@@ -708,5 +756,220 @@ describe("UPG CheckTxnStatus references after payment", () => {
       lastError: null,
     });
     expect(db.docs.get(1).paid).toBe(true);
+  });
+});
+
+describe("Company payment methods", () => {
+  const flashOff = { enabled: false } as unknown as FlashConfig;
+  const qr = { systemReference: "111031", txnId: "111031", qrCode: "000201QR" };
+  function setup(company = companyRow(), upg: Partial<UpgService> = {}) {
+    const { client, db } = fakePrisma(125050, company);
+    const service = new PaymentsService(
+      client,
+      {} as any,
+      flashOff,
+      upgConfig,
+      upg as UpgService,
+    );
+    return { service, db };
+  }
+
+  it("keeps company keys encrypted and unreadable without the right key", () => {
+    const stored = encryptSecret(APPENDIX_C_KEY);
+    expect(stored).not.toContain(APPENDIX_C_KEY);
+    expect(decryptSecret(stored)).toBe(APPENDIX_C_KEY);
+    expect(decryptSecret(`${stored.slice(0, -4)}AAAA`)).toBeNull();
+    expect(companyUpgMerchant(companyRow())).toMatchObject({
+      identity: "11000000025:800022",
+    });
+    expect(companyUpgMerchant(companyRow({ upgEnabled: false }))).toBeNull();
+    expect(
+      companyUpgMerchant(companyRow({ upgSecretKey: "not-encrypted" })),
+    ).toBeNull();
+  });
+
+  it("lists every method the company offers, with its payment details", async () => {
+    const { service } = setup();
+    const status = await service.status({ documentId: 1 }, { id: 7 });
+    expect(status.methods).toEqual([
+      { provider: "UPG", type: "QR", requestToPay: true },
+      {
+        provider: "PAYMENT_LINK",
+        type: "MANUAL",
+        requestToPay: false,
+        paymentLink: "https://pay.example.com/insurance",
+      },
+      {
+        provider: "BANK_TRANSFER",
+        type: "MANUAL",
+        requestToPay: false,
+        bankName: "CIB",
+        accountNumber: "100012345678",
+      },
+    ]);
+  });
+
+  it("creates the QR on the company's own UPG account", async () => {
+    const generateQr = jest.fn().mockResolvedValue(qr);
+    const { service, db } = setup(companyRow(), { generateQr });
+    const view = await service.checkout({ documentId: 1 }, { id: 7 });
+    expect(generateQr.mock.calls[0][0]).toMatchObject({
+      merchantId: "11000000025",
+      terminalId: "800022",
+    });
+    expect(db.payments.get(view.id).integrationId).toBe("11000000025:800022");
+  });
+
+  it("offers no online checkout to a company without a UPG account", async () => {
+    const { service } = setup(companyRow({ upgEnabled: false }));
+    const status = await service.status({ documentId: 1 }, { id: 7 });
+    expect(status.methods.map((m) => m.provider)).toEqual([
+      "PAYMENT_LINK",
+      "BANK_TRANSFER",
+    ]);
+    await expect(
+      service.checkout({ documentId: 1 }, { id: 7 }),
+    ).rejects.toThrow("No online payment method is set up for this company");
+  });
+
+  it("rejects a notification for a merchant that is not one of our companies", async () => {
+    const { service } = setup();
+    await expect(
+      service.upgNotification({
+        MerchantId: "19999999999",
+        TerminalId: "999999",
+        SecureHash: "00".repeat(32),
+      }),
+    ).rejects.toThrow("MERCHANT_MISMATCH");
+  });
+
+  it("bank transfer: proof waits for the admin, approval activates the policy", async () => {
+    const { service, db } = setup();
+    const view = await service.submitProof({ documentId: 1 }, { id: 7 }, {
+      method: "BANK_TRANSFER",
+      reference: " TRX-889 ",
+      image: "uploads/payments/1.jpg",
+    });
+    expect(view).toMatchObject({
+      provider: "BANK_TRANSFER",
+      status: "PENDING",
+      proofReference: "TRX-889",
+      proofImage: "uploads/payments/1.jpg",
+      qrCode: null,
+    });
+    expect(db.docs.get(1).paid).toBe(false);
+    // A second proof or an online checkout waits for the decision.
+    await expect(
+      service.submitProof({ documentId: 1 }, { id: 7 }, {
+        method: "PAYMENT_LINK",
+        reference: "X",
+      }),
+    ).rejects.toThrow("Your payment proof is under review");
+    await expect(
+      service.checkout({ documentId: 1 }, { id: 7 }),
+    ).rejects.toThrow("Your payment proof is under review");
+    // Customers cannot approve their own proof.
+    await expect(service.adminApprove(view.id, { id: 7 })).rejects.toThrow(
+      "Only admins",
+    );
+    await service.adminApprove(view.id, { id: 1 });
+    expect(db.payments.get(view.id)).toMatchObject({
+      status: "SUCCEEDED",
+      reviewedById: 1,
+    });
+    expect(db.docs.get(1).paid).toBe(true);
+    await expect(service.adminApprove(view.id, { id: 1 })).rejects.toThrow(
+      "already reviewed",
+    );
+  });
+
+  it("a rejected proof tells the customer why and can be sent again", async () => {
+    const { service, db } = setup();
+    const view = await service.submitProof({ documentId: 1 }, { id: 7 }, {
+      method: "PAYMENT_LINK",
+      reference: "123",
+    });
+    await service.adminReject(view.id, "No transfer with this number", {
+      id: 1,
+    });
+    expect(db.payments.get(view.id)).toMatchObject({
+      status: "CANCELED",
+      activeKey: null,
+      rejectionReason: "No transfer with this number",
+    });
+    expect(db.docs.get(1).paid).toBe(false);
+    expect(db.notifications.at(-1)).toMatchObject({ userId: 7 });
+    const again = await service.submitProof({ documentId: 1 }, { id: 7 }, {
+      method: "PAYMENT_LINK",
+      image: "uploads/payments/2.png",
+    });
+    expect(again.status).toBe("PENDING");
+  });
+
+  it("needs a screenshot or a transaction number, and a method the company offers", async () => {
+    const { service } = setup(companyRow({ paymentLink: null }));
+    await expect(
+      service.submitProof({ documentId: 1 }, { id: 7 }, {
+        method: "BANK_TRANSFER",
+        reference: "  ",
+      }),
+    ).rejects.toThrow("screenshot or the transaction number");
+    await expect(
+      service.submitProof({ documentId: 1 }, { id: 7 }, {
+        method: "PAYMENT_LINK",
+        reference: "1",
+      }),
+    ).rejects.toThrow("does not accept this payment method");
+    await expect(
+      service.submitProof({ documentId: 1 }, { id: 7 }, {
+        method: "UPG",
+        reference: "1",
+      }),
+    ).rejects.toThrow("only sent for bank transfers");
+  });
+
+  it("checks a checkout made before per-company accounts with the platform account", async () => {
+    const { client, db } = fakePrisma(125050, companyRow({ upgEnabled: false }));
+    const checkStatus = jest.fn().mockResolvedValue({
+      isPaid: true,
+      systemReference: "555",
+      merchantReference: null,
+      amountCents: 125050,
+      paidThrough: "Tahweel",
+      networkReference: null,
+    });
+    const platform: UpgMerchant = { ...merchant, identity: "10000000000:700000", merchantId: "10000000000", terminalId: "700000" };
+    const service = new PaymentsService(
+      client,
+      {} as any,
+      flashOff,
+      { ...upgConfig, settings, enabled: true, platformMerchant: platform } as unknown as UpgConfig,
+      { checkStatus } as unknown as UpgService,
+    );
+    db.payments.set("legacy-1", {
+      id: "legacy-1",
+      documentId: 1,
+      renewalId: null,
+      targetKey: "document:1",
+      activeKey: "document:1",
+      amountCents: 125050,
+      currency: "EGP",
+      provider: "UPG",
+      integrationId: platform.identity,
+      apiBaseUrl: settings.baseUrl,
+      status: "PENDING",
+      providerReference: "555",
+      providerTxnId: "555",
+      qrCode: "000201QR",
+      paidAt: null,
+      reviewReason: null,
+      cancelRequestedAt: null,
+      leaseToken: null,
+      leaseUntil: null,
+      expiresAt: new Date(Date.now() + 60000),
+    });
+    await service.synchronize("legacy-1");
+    expect(checkStatus.mock.calls[0][0]).toBe(platform);
+    expect(db.payments.get("legacy-1").status).toBe("SUCCEEDED");
   });
 });

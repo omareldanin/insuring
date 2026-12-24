@@ -24,7 +24,7 @@ import {
   verifyFlashSignature,
   verifyUpgNotification,
 } from "./payment-utils";
-import { UpgConfig } from "./upg.config";
+import { companyUpgMerchant, UpgConfig, UpgMerchant } from "./upg.config";
 import { UpgApiError, UpgQr, UpgService, UpgTxnStatus } from "./upg.service";
 
 export type PaymentActor = { id: number };
@@ -35,8 +35,38 @@ export type ApprovalInput = {
   documentNumber?: string;
 };
 type Target = { documentId: number; renewalId?: number };
-/** Preference order when the client does not choose a method. Only enabled providers are offered. */
+/** Online gateways, in preference order when the client does not choose one. */
 const PROVIDER_ORDER: PaymentProvider[] = ["UPG", "FLASH"];
+/** Manual methods: the customer pays the company directly and sends proof for an admin to review. */
+export const MANUAL_PROVIDERS = ["PAYMENT_LINK", "BANK_TRANSFER"] as const;
+export type ManualProvider = (typeof MANUAL_PROVIDERS)[number];
+const isManual = (provider: PaymentProvider): provider is ManualProvider =>
+  (MANUAL_PROVIDERS as readonly string[]).includes(provider);
+/** The company fields that decide which methods it offers. Selecting them explicitly overrides the global omit of the keys. */
+const companyPaymentSelect = {
+  id: true,
+  paymentLink: true,
+  bankName: true,
+  accountNumber: true,
+  upgEnabled: true,
+  upgMerchantId: true,
+  upgTerminalId: true,
+  upgSecretKey: true,
+  upgNotificationKey: true,
+} satisfies Prisma.InsuranceCompanySelect;
+type CompanyPayment = Prisma.InsuranceCompanyGetPayload<{
+  select: typeof companyPaymentSelect;
+}>;
+export type PaymentMethodView = {
+  provider: PaymentProvider;
+  type: "QR" | "PAYMENT_LINK" | "MANUAL";
+  requestToPay: boolean;
+  /** PAYMENT_LINK: where the customer pays. */
+  paymentLink?: string;
+  /** BANK_TRANSFER: where the customer transfers. */
+  bankName?: string;
+  accountNumber?: string;
+};
 /** A UPG QR cannot be canceled at the gateway; it is released only after validity + this grace period is confirmed unpaid. */
 const UPG_EXPIRY_GRACE_MS = 5 * 60 * 1000;
 const UPG_R2P_COOLDOWN_MS = 60 * 1000;
@@ -66,17 +96,80 @@ export class PaymentsService {
   }
 
   private providerEnabled(provider: PaymentProvider) {
+    if (isManual(provider)) return true;
     return provider === "UPG" ? this.upgConfig.enabled : this.config.enabled;
   }
 
-  /** Validates configuration for a provider and returns the identity stored on its checkouts. Throws 503 when disabled. */
-  private gateway(provider: PaymentProvider) {
+  /** Throws 503 when the provider's gateway is switched off or misconfigured. Manual methods have no gateway. */
+  private assertGateway(provider: PaymentProvider) {
+    if (provider === "UPG") this.upgConfig.settings;
+    else if (provider === "FLASH") this.config.settings;
+  }
+
+  /** The identity stored on a new checkout: the company's UPG account, or the Flash integration. */
+  private gateway(provider: PaymentProvider, company: CompanyPayment | null) {
     if (provider === "UPG") {
       const cfg = this.upgConfig.settings;
-      return { integrationId: cfg.identity, apiBaseUrl: cfg.baseUrl };
+      const merchant = companyUpgMerchant(company);
+      if (!merchant)
+        throw new ServiceUnavailableException(
+          "UPG payments are not set up for this company",
+        );
+      return { integrationId: merchant.identity, apiBaseUrl: cfg.baseUrl };
     }
     const cfg = this.config.settings;
     return { integrationId: cfg.integrationId, apiBaseUrl: cfg.baseUrl };
+  }
+
+  /** Payment methods one company offers, in the order the app shows them. */
+  companyMethods(company: CompanyPayment | null): PaymentMethodView[] {
+    const methods: PaymentMethodView[] = [];
+    if (this.upgConfig.enabled && companyUpgMerchant(company))
+      methods.push({ provider: "UPG", type: "QR", requestToPay: true });
+    if (this.config.enabled)
+      methods.push({
+        provider: "FLASH",
+        type: "PAYMENT_LINK",
+        requestToPay: false,
+      });
+    if (company?.paymentLink)
+      methods.push({
+        provider: "PAYMENT_LINK",
+        type: "MANUAL",
+        requestToPay: false,
+        paymentLink: company.paymentLink,
+      });
+    if (company?.bankName && company.accountNumber)
+      methods.push({
+        provider: "BANK_TRANSFER",
+        type: "MANUAL",
+        requestToPay: false,
+        bankName: company.bankName,
+        accountNumber: company.accountNumber,
+      });
+    return methods;
+  }
+
+  private async company(tx: Prisma.TransactionClient, companyId: number) {
+    return tx.insuranceCompany.findUnique({
+      where: { id: companyId },
+      select: companyPaymentSelect,
+    });
+  }
+
+  /**
+   * The UPG account a checkout was created with: the company's own, or (for checkouts made before
+   * per-company accounts) the platform account in .env. Null when neither matches any more.
+   */
+  private async upgMerchantFor(
+    identity: string,
+    companyId: number,
+  ): Promise<UpgMerchant | null> {
+    const own = companyUpgMerchant(await this.company(this.prisma, companyId));
+    if (own?.identity === identity) return own;
+    const platform = this.upgConfig.platformMerchant;
+    if (platform?.identity === identity) return platform;
+    return null;
   }
 
   /** Optional link to the app's own payment page (PAYMENT_PAGE_BASE_URL); independent of the gateway. */
@@ -105,18 +198,34 @@ export class PaymentsService {
     };
   }
 
-  private resolveProvider(requested?: PaymentProvider) {
-    const enabled = this.enabledProviders();
+  /** Picks the online gateway for a checkout. Manual methods are paid with submitProof instead. */
+  private resolveProvider(
+    company: CompanyPayment | null,
+    requested?: PaymentProvider,
+  ) {
+    if (requested && isManual(requested))
+      throw new BadRequestException(
+        "Send the payment proof for this method instead of a checkout",
+      );
+    if (requested && !this.providerEnabled(requested))
+      throw new ServiceUnavailableException(
+        `${requested} payments are disabled`,
+      );
+    const online: PaymentProvider[] = this.companyMethods(company)
+      .map((method) => method.provider)
+      .filter((provider) => !isManual(provider));
     if (requested) {
-      if (!enabled.includes(requested))
+      if (!online.includes(requested))
         throw new ServiceUnavailableException(
-          `${requested} payments are disabled`,
+          `${requested} payments are not set up for this company`,
         );
       return requested;
     }
-    if (!enabled.length)
-      throw new ServiceUnavailableException("No payment method is enabled");
-    return enabled[0];
+    if (!online.length)
+      throw new ServiceUnavailableException(
+        "No online payment method is set up for this company",
+      );
+    return online[0];
   }
 
   private key(target: Target) {
@@ -229,7 +338,7 @@ export class PaymentsService {
           }))
         ) {
           throw new ConflictException(
-            "Cancel the unpaid Flash checkout before changing approval; paid approvals are immutable",
+            "Cancel the open payment (or reject its proof) before changing approval; paid approvals are immutable",
           );
         }
         await tx.insuranceDocument.update({
@@ -363,11 +472,16 @@ export class PaymentsService {
     actor: PaymentActor,
     requested?: PaymentProvider,
   ) {
-    const provider = this.resolveProvider(requested);
-    const gateway = this.gateway(provider);
+    if (requested && !isManual(requested) && !this.providerEnabled(requested))
+      throw new ServiceUnavailableException(
+        `${requested} payments are disabled`,
+      );
     const payment = await this.locked(target.documentId, async (tx) => {
       const { doc, obligation } = await this.targetRecord(tx, target);
       await this.access(tx, doc, actor);
+      const company = await this.company(tx, doc.companyId);
+      const provider = this.resolveProvider(company, requested);
+      const gateway = this.gateway(provider, company);
       if (!obligation.confirmed || !obligation.approvedAmountCents)
         throw new ConflictException(
           "Admin must approve a final amount before payment",
@@ -390,6 +504,10 @@ export class PaymentsService {
         );
       }
       if (active) {
+        if (isManual(active.provider))
+          throw new ConflictException(
+            "Your payment proof is under review",
+          );
         if (requested && active.provider !== requested)
           throw new ConflictException(
             "Another payment method already has an open checkout; cancel it first",
@@ -421,7 +539,8 @@ export class PaymentsService {
 
   async status(target: Target, actor: PaymentActor) {
     await this.assertDocumentAccess(target.documentId, actor);
-    const { obligation } = await this.targetRecord(this.prisma, target);
+    const { doc, obligation } = await this.targetRecord(this.prisma, target);
+    const company = await this.company(this.prisma, doc.companyId);
     const payment = await this.prisma.payment.findFirst({
       where: { targetKey: this.key(target) },
       orderBy: { createdAt: "desc" },
@@ -432,7 +551,7 @@ export class PaymentsService {
       amountCents: obligation.approvedAmountCents,
       currency: obligation.currency,
       payment: payment ? this.paymentView(payment) : null,
-      methods: this.methods().methods,
+      methods: this.companyMethods(company),
     };
   }
 
@@ -466,6 +585,12 @@ export class PaymentsService {
         !!payment.cancelRequestedAt &&
         payment.status !== "CANCELED" &&
         !payment.paidAt,
+      // Manual methods: what the customer sent and, if rejected, why.
+      proofImage: payment.proofImage,
+      proofReference: payment.proofReference,
+      submittedAt: payment.submittedAt,
+      reviewedAt: payment.reviewedAt,
+      rejectionReason: payment.rejectionReason,
     };
   }
 
@@ -477,7 +602,26 @@ export class PaymentsService {
       throw new ConflictException("Payment requires manual review");
     if (payment.paidAt)
       throw new ConflictException("A successful payment cannot be canceled");
-    this.gateway(payment.provider);
+    if (isManual(payment.provider)) {
+      // Nothing is held at a gateway: a proof still waiting for review can simply be withdrawn.
+      await this.locked(payment.documentId, async (tx) => {
+        const current = await tx.payment.findUniqueOrThrow({ where: { id } });
+        if (current.status !== "PENDING")
+          throw new ConflictException("This proof was already reviewed");
+        await tx.payment.update({
+          where: { id },
+          data: {
+            status: "CANCELED",
+            activeKey: null,
+            providerStatus: "withdrawn",
+          },
+        });
+      });
+      return this.paymentView(
+        await this.prisma.payment.findUniqueOrThrow({ where: { id } }),
+      );
+    }
+    this.assertGateway(payment.provider);
     await this.prisma.payment.update({
       where: { id },
       data: { cancelRequestedAt: new Date(), nextCheckAt: new Date() },
@@ -586,7 +730,7 @@ export class PaymentsService {
         },
       });
       provider = payment.provider;
-      if (payment.reviewReason) return;
+      if (payment.reviewReason || isManual(payment.provider)) return;
       if (payment.provider === "UPG") {
         await this.synchronizeUpg(payment, token, allowCreate);
         return;
@@ -835,15 +979,16 @@ export class PaymentsService {
 
   /** UPG: create the QR once, then confirm payment only through CheckTxnStatus (never from a notification body). */
   private async synchronizeUpg(
-    payment: Payment,
+    payment: Payment & { document: { companyId: number } },
     token: string,
     allowCreate: boolean,
   ) {
     const cfg = this.upgConfig.settings;
-    if (
-      payment.integrationId !== cfg.identity ||
-      payment.apiBaseUrl !== cfg.baseUrl
-    )
+    const merchant = await this.upgMerchantFor(
+      payment.integrationId,
+      payment.document.companyId,
+    );
+    if (!merchant || payment.apiBaseUrl !== cfg.baseUrl)
       throw new Error("CONFIGURATION_MISMATCH");
     if (!payment.providerReference) {
       if (payment.status !== "CREATING") return;
@@ -851,7 +996,7 @@ export class PaymentsService {
       if (payment.cancelRequestedAt)
         return this.applyUpg(payment.id, token, { release: true });
       if (!allowCreate) return;
-      const qr = await this.upg.generateQr({
+      const qr = await this.upg.generateQr(merchant, {
         paymentId: payment.id,
         amountCents: payment.amountCents,
       });
@@ -860,7 +1005,10 @@ export class PaymentsService {
         validityMinutes: cfg.validityMinutes,
       });
     }
-    const status = await this.upg.checkStatus(payment.providerReference);
+    const status = await this.upg.checkStatus(
+      merchant,
+      payment.providerReference,
+    );
     return this.applyUpg(payment.id, token, { status });
   }
 
@@ -991,15 +1139,16 @@ export class PaymentsService {
 
   /** UPG notification service (§2.5). Authenticated by SecureHash; used only as a trigger to re-check status. */
   async upgNotification(body: unknown) {
-    const cfg = this.upgConfig.settings;
-    const eventHash = verifyUpgNotification(body, cfg.notificationKey);
-    if (!eventHash || !record(body))
-      throw new UnauthorizedException("Invalid UPG signature");
-    if (
-      String(body.MerchantId ?? "") !== cfg.merchantId ||
-      String(body.TerminalId ?? "") !== cfg.terminalId
-    )
-      throw new BadRequestException("MERCHANT_MISMATCH");
+    this.upgConfig.settings;
+    if (!record(body)) throw new UnauthorizedException("Invalid UPG signature");
+    // Every company has its own merchant: find whose account this is, then check its signature.
+    const merchant = await this.notificationMerchant(
+      String(body.MerchantId ?? "").trim(),
+      String(body.TerminalId ?? "").trim(),
+    );
+    if (!merchant) throw new BadRequestException("MERCHANT_MISMATCH");
+    const eventHash = verifyUpgNotification(body, merchant.notificationKey);
+    if (!eventHash) throw new UnauthorizedException("Invalid UPG signature");
     const systemReference =
       (typeof body.SystemReference === "number" ||
         typeof body.SystemReference === "string") &&
@@ -1020,7 +1169,11 @@ export class PaymentsService {
     if (merchantReference) match.push({ id: merchantReference });
     const payment = match.length
       ? await this.prisma.payment.findFirst({
-          where: { provider: "UPG", OR: match },
+          where: {
+            provider: "UPG",
+            integrationId: merchant.identity,
+            OR: match,
+          },
         })
       : null;
     const event = await this.prisma.upgPaymentEvent.upsert({
@@ -1063,6 +1216,25 @@ export class PaymentsService {
     return { Message: "Approved", Success: true };
   }
 
+  /** The account a notification is for: a company's UPG merchant, or the legacy platform one. */
+  private async notificationMerchant(merchantId: string, terminalId: string) {
+    if (!merchantId || !terminalId) return null;
+    const companies = await this.prisma.insuranceCompany.findMany({
+      where: { upgMerchantId: merchantId, upgTerminalId: terminalId },
+      select: companyPaymentSelect,
+      take: 5,
+    });
+    for (const company of companies) {
+      const merchant = companyUpgMerchant(company);
+      if (merchant) return merchant;
+    }
+    const platform = this.upgConfig.platformMerchant;
+    return platform?.merchantId === merchantId &&
+      platform.terminalId === terminalId
+      ? platform
+      : null;
+  }
+
   /** Sends a Tahweel Request-to-Pay for an existing, unexpired UPG QR (§2.3.3). */
   async requestToPay(
     id: string,
@@ -1082,6 +1254,14 @@ export class PaymentsService {
         "Request to pay is only available for UPG payments",
       );
     this.upgConfig.settings;
+    const merchant = await this.upgMerchantFor(
+      payment.integrationId,
+      payment.document.companyId,
+    );
+    if (!merchant)
+      throw new ServiceUnavailableException(
+        "UPG payments are not set up for this company",
+      );
     if (
       !this.paymentView(payment).canRequestToPay ||
       payment.reviewReason ||
@@ -1104,7 +1284,7 @@ export class PaymentsService {
       );
     this.r2pSentAt.set(id, Date.now());
     try {
-      await this.upg.requestToPay({
+      await this.upg.requestToPay(merchant, {
         paymentId: payment.id,
         systemReference: payment.providerReference,
         txnId: payment.providerTxnId ?? payment.providerReference,
@@ -1122,6 +1302,181 @@ export class PaymentsService {
       sent: true,
       mobileNumber: `${"*".repeat(Math.max(0, mobile.length - 4))}${mobile.slice(-4)}`,
     };
+  }
+
+  /**
+   * Bank transfer / payment link: the customer has paid the company directly and sends a screenshot
+   * and/or the transaction number. Nothing is settled until an admin approves it.
+   */
+  async submitProof(
+    target: Target,
+    actor: PaymentActor,
+    input: {
+      method: PaymentProvider;
+      reference?: string | null;
+      image?: string | null;
+    },
+  ) {
+    if (!isManual(input.method))
+      throw new BadRequestException(
+        "Proof is only sent for bank transfers and payment links",
+      );
+    const reference = input.reference?.trim() || null;
+    const image = input.image || null;
+    if (!reference && !image)
+      throw new BadRequestException(
+        "Send the transfer screenshot or the transaction number",
+      );
+    if (reference && reference.length > 100)
+      throw new BadRequestException("The transaction number is too long");
+    const payment = await this.locked(target.documentId, async (tx) => {
+      const { doc, obligation, renewal } = await this.targetRecord(tx, target);
+      await this.access(tx, doc, actor);
+      if (!obligation.confirmed || !obligation.approvedAmountCents)
+        throw new ConflictException(
+          "Admin must approve a final amount before payment",
+        );
+      if (obligation.paid) throw new ConflictException("Already paid");
+      const company = await this.company(tx, doc.companyId);
+      if (
+        !this.companyMethods(company).some(
+          (method) => method.provider === input.method,
+        )
+      )
+        throw new BadRequestException(
+          "This company does not accept this payment method",
+        );
+      if (
+        await tx.payment.findFirst({
+          where: {
+            targetKey: this.key(target),
+            status: "REVIEW",
+            activeKey: null,
+          },
+        })
+      )
+        throw new ConflictException(
+          "A previous payment requires review before another checkout",
+        );
+      const active = await tx.payment.findUnique({
+        where: { activeKey: this.key(target) },
+      });
+      if (active)
+        throw new ConflictException(
+          isManual(active.provider)
+            ? "Your payment proof is under review"
+            : "An online payment is still open for this policy; wait until it expires",
+        );
+      // Older dashboard screens read the proof from the document / renewal itself.
+      if (renewal)
+        await tx.insuranceDocumentRenew.update({
+          where: { id: renewal.id },
+          data: { paidKey: reference, paidImage: image },
+        });
+      else
+        await tx.insuranceDocument.update({
+          where: { id: doc.id },
+          data: { paidKey: reference, paidImage: image },
+        });
+      return tx.payment.create({
+        data: {
+          id: randomUUID(),
+          documentId: target.documentId,
+          renewalId: target.renewalId,
+          targetKey: this.key(target),
+          activeKey: this.key(target),
+          amountCents: obligation.approvedAmountCents,
+          currency: obligation.currency,
+          provider: input.method,
+          integrationId: `company:${doc.companyId}`,
+          apiBaseUrl: "manual",
+          status: "PENDING",
+          providerStatus: "submitted",
+          proofImage: image,
+          proofReference: reference,
+          submittedAt: new Date(),
+        },
+      });
+    });
+    return this.paymentView(payment);
+  }
+
+  /** Admin confirmed the money arrived in the company's account: settle the policy or renewal. */
+  async adminApprove(id: string, actor: PaymentActor) {
+    const admin = await this.actor(this.prisma, actor, true);
+    const payment = await this.prisma.payment.findUnique({ where: { id } });
+    if (!payment) throw new NotFoundException("Payment not found");
+    if (!isManual(payment.provider))
+      throw new BadRequestException(
+        "Only bank transfer and payment link proofs are approved by hand",
+      );
+    await this.locked(payment.documentId, async (tx) => {
+      const current = await tx.payment.findUniqueOrThrow({ where: { id } });
+      if (current.status !== "PENDING")
+        throw new ConflictException("This proof was already reviewed");
+      const settled = await this.settleObligation(tx, current);
+      if ("review" in settled)
+        throw new ConflictException(
+          settled.review === "APPROVAL_CHANGED"
+            ? "The approved amount changed after this proof was sent; reject it and ask for a new one"
+            : settled.review === "DUPLICATE_SUCCESS_REQUIRES_REVIEW"
+              ? "This policy is already paid"
+              : settled.review,
+        );
+      await tx.payment.update({
+        where: { id },
+        data: {
+          status: "SUCCEEDED",
+          paidAt: settled.paidAt,
+          providerStatus: "approved",
+          reviewedAt: new Date(),
+          reviewedById: admin.id,
+          lastError: null,
+        },
+      });
+    });
+    return this.adminDetail(id, actor);
+  }
+
+  /** The proof does not match a transfer: the customer is told why and can send a new one. */
+  async adminReject(id: string, reason: string, actor: PaymentActor) {
+    const admin = await this.actor(this.prisma, actor, true);
+    const text = reason?.trim();
+    if (!text) throw new BadRequestException("A reason is required");
+    const payment = await this.prisma.payment.findUnique({ where: { id } });
+    if (!payment) throw new NotFoundException("Payment not found");
+    if (!isManual(payment.provider))
+      throw new BadRequestException(
+        "Only bank transfer and payment link proofs are rejected by hand",
+      );
+    await this.locked(payment.documentId, async (tx) => {
+      const current = await tx.payment.findUniqueOrThrow({ where: { id } });
+      if (current.status !== "PENDING")
+        throw new ConflictException("This proof was already reviewed");
+      const { doc } = await this.targetRecord(tx, {
+        documentId: current.documentId,
+        renewalId: current.renewalId ?? undefined,
+      });
+      await tx.payment.update({
+        where: { id },
+        data: {
+          status: "CANCELED",
+          activeKey: null,
+          providerStatus: "rejected",
+          rejectionReason: text.slice(0, 500),
+          reviewedAt: new Date(),
+          reviewedById: admin.id,
+        },
+      });
+      await tx.notification.create({
+        data: {
+          userId: doc.userId,
+          title: "تم رفض إثبات الدفع",
+          content: `وثيقة ${doc.documentNumber || doc.id}: ${text.slice(0, 300)}`,
+        },
+      });
+    });
+    return this.adminDetail(id, actor);
   }
 
   async listReview(actor: PaymentActor) {
@@ -1162,12 +1517,18 @@ export class PaymentsService {
       updatedAt: payment.updatedAt,
       cancelRequestedAt: payment.cancelRequestedAt,
       canCancel:
+        !isManual(payment.provider) &&
         this.providerEnabled(payment.provider) &&
         !payment.paidAt &&
         !payment.reviewReason &&
         payment.status !== "CANCELED" &&
         !payment.cancelRequestedAt,
-      canSync: this.providerEnabled(payment.provider) && !payment.reviewReason,
+      canSync:
+        !isManual(payment.provider) &&
+        this.providerEnabled(payment.provider) &&
+        !payment.reviewReason,
+      // Manual methods: the admin checks the proof against the company's account.
+      canReview: isManual(payment.provider) && payment.status === "PENDING",
     };
   }
 
@@ -1176,8 +1537,10 @@ export class PaymentsService {
     const { page = 1, size = 20 } = query;
     const search = query.search?.trim();
     const where: Prisma.PaymentWhereInput = {
-      status: query.status,
-      provider: query.provider,
+      status: query.needsReview ? "PENDING" : query.status,
+      provider: query.needsReview
+        ? { in: [...MANUAL_PROVIDERS] }
+        : query.provider,
       documentId: query.documentId,
       renewalId: query.renewalId,
       AND:
@@ -1193,6 +1556,9 @@ export class PaymentsService {
               { flashOrderId: { contains: search, mode: "insensitive" } },
               { providerReference: { contains: search } },
               {
+                proofReference: { contains: search, mode: "insensitive" },
+              },
+              {
                 document: {
                   documentNumber: { contains: search, mode: "insensitive" },
                 },
@@ -1207,12 +1573,15 @@ export class PaymentsService {
           }
         : {}),
     };
-    const [rows, groups] = await this.prisma.$transaction(
+    const [rows, groups, awaitingReview] = await this.prisma.$transaction(
       async (tx) => {
         const groups = await tx.payment.groupBy({
           by: ["status"],
           where,
           _count: { _all: true },
+        });
+        const awaitingReview = await tx.payment.count({
+          where: { provider: { in: [...MANUAL_PROVIDERS] }, status: "PENDING" },
         });
         const rows = await tx.payment.findMany({
           where,
@@ -1221,7 +1590,7 @@ export class PaymentsService {
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           include: { document: { select: adminDocumentSelect } },
         });
-        return [rows, groups] as const;
+        return [rows, groups, awaitingReview] as const;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );
@@ -1244,6 +1613,7 @@ export class PaymentsService {
       size,
       totalPages: Math.ceil(total / size),
       counts,
+      awaitingReview,
       paymentsEnabled: this.enabledProviders().length > 0,
       methods: this.enabledProviders(),
     };
@@ -1318,7 +1688,11 @@ export class PaymentsService {
     if (!payment) throw new NotFoundException("Payment not found");
     if (payment.reviewReason)
       throw new ConflictException("Payment requires manual review");
-    this.gateway(payment.provider);
+    if (isManual(payment.provider))
+      throw new BadRequestException(
+        "Manual payments are approved or rejected, not synced",
+      );
+    this.assertGateway(payment.provider);
     await this.synchronize(id, payment.status === "CREATING");
     return this.adminDetail(id, actor);
   }

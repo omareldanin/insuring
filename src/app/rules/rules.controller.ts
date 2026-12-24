@@ -2,45 +2,84 @@ import {
   Body,
   Controller,
   Get,
+  Param,
+  ParseIntPipe,
+  Patch,
   Post,
   Query,
+  Req,
   UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
 import { RulesService } from "./rules.service";
 import {
+  CreateCarRangesDto,
   CreateCarRuleDto,
   CreateHealthRulesDto,
+  CreateLifeRulesDto,
   DeleteRulesDto,
   GetCarOffersDto,
   GetFamilyOffersDto,
   GetOffersDto,
+  UpdateCarGroupDto,
 } from "./rules.dto";
-import { CreateLifeRulesDto } from "./rules.dto";
 import { JwtAuthGuard } from "src/middlewares/jwt-auth.guard";
 import { NoFilesInterceptor } from "@nestjs/platform-express";
+import { LoggedInUserType } from "../auth/auth.dto";
+
+type AuthedRequest = { user?: LoggedInUserType };
 
 @Controller("rules")
 export class RulesController {
   constructor(private readonly service: RulesService) {}
 
-  /* ========= CREATE RULES ========= */
+  /* ========= CREATE / EDIT RULES (admins) ========= */
   @UseGuards(JwtAuthGuard)
   @Post("health")
-  createHealth(@Body() dto: CreateHealthRulesDto) {
+  async createHealth(
+    @Req() req: AuthedRequest,
+    @Body() dto: CreateHealthRulesDto,
+  ) {
+    await this.service.assertAdmin(req.user);
     return this.service.upsertHealthRules(dto);
   }
 
   @UseGuards(JwtAuthGuard)
   @Post("life")
-  createLife(@Body() dto: CreateLifeRulesDto) {
+  async createLife(@Req() req: AuthedRequest, @Body() dto: CreateLifeRulesDto) {
+    await this.service.assertAdmin(req.user);
     return this.service.upsertLifeRules(dto);
   }
 
-  // @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard)
   @Post("car")
-  upsert(@Body() dto: CreateCarRuleDto & { id?: number }) {
+  async upsert(
+    @Req() req: AuthedRequest,
+    @Body() dto: CreateCarRuleDto & { id?: number },
+  ) {
+    await this.service.assertAdmin(req.user);
     return this.service.upsertCarRule(dto);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post("car/ranges")
+  async upsertCarRanges(
+    @Req() req: AuthedRequest,
+    @Body() dto: CreateCarRangesDto,
+  ) {
+    await this.service.assertAdmin(req.user);
+    return this.service.upsertCarRanges(dto);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Patch("car/groups/:id")
+  async updateCarGroup(
+    @Req() req: AuthedRequest,
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: UpdateCarGroupDto,
+  ) {
+    await this.service.assertAdmin(req.user);
+    return this.service.updateCarGroup(id, dto);
   }
   /* ========= GET OFFERS ========= */
 
@@ -85,19 +124,33 @@ export class RulesController {
 
   @UseGuards(JwtAuthGuard)
   @Post("health/delete")
-  deleteHealth(@Body() dto: DeleteRulesDto) {
+  async deleteHealth(@Req() req: AuthedRequest, @Body() dto: DeleteRulesDto) {
+    await this.service.assertAdmin(req.user);
     return this.service.deleteHealthRules(dto);
   }
 
   @UseGuards(JwtAuthGuard)
   @Post("life/delete")
-  deleteLife(@Body() dto: DeleteRulesDto) {
+  async deleteLife(@Req() req: AuthedRequest, @Body() dto: DeleteRulesDto) {
+    await this.service.assertAdmin(req.user);
     return this.service.deleteLifeRules(dto);
   }
 
   @UseGuards(JwtAuthGuard)
   @Post("car/delete")
-  deleteCar(@Body() dto: DeleteRulesDto) {
+  async deleteCar(@Req() req: AuthedRequest, @Body() dto: DeleteRulesDto) {
+    await this.service.assertAdmin(req.user);
     return this.service.deleteCarRules(dto);
+  }
+
+  /** Removes cars from a group (ids are group rows from getRules). */
+  @UseGuards(JwtAuthGuard)
+  @Post("car/group-items/delete")
+  async deleteCarGroupItems(
+    @Req() req: AuthedRequest,
+    @Body() dto: DeleteRulesDto,
+  ) {
+    await this.service.assertAdmin(req.user);
+    return this.service.deleteCarRulesGroupItem(dto);
   }
 }

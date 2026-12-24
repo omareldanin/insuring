@@ -8,6 +8,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
@@ -16,16 +17,33 @@ import { InsuranceTypeEnum } from "@prisma/client";
 import { JwtAuthGuard } from "src/middlewares/jwt-auth.guard";
 import { PlansService } from "./plans.service";
 import { NoFilesInterceptor } from "@nestjs/platform-express";
+import { PrismaService } from "src/prisma/prisma.service";
+import { assertActiveAdmin } from "src/middlewares/assert-admin";
+
+type AuthedRequest = { user?: { id?: number } };
+const ADMIN_ONLY = "Only admins can manage insurance plans";
 
 @Controller("insurance-plans")
 export class PlansController {
-  constructor(private readonly service: PlansService) {}
+  constructor(
+    private readonly service: PlansService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   @UseGuards(JwtAuthGuard)
   @UseInterceptors(NoFilesInterceptor())
   @Post("/create")
-  create(@Body() dto: CreatePlanDto) {
+  async create(@Req() req: AuthedRequest, @Body() dto: CreatePlanDto) {
+    await assertActiveAdmin(this.prisma, req.user, ADMIN_ONLY);
     return this.service.create(dto);
+  }
+
+  /** Dashboard: all plans with the companies, prices and policies that use each. */
+  @UseGuards(JwtAuthGuard)
+  @Get("/admin/all")
+  async findAllAdmin(@Req() req: AuthedRequest) {
+    await assertActiveAdmin(this.prisma, req.user, ADMIN_ONLY);
+    return this.service.findAllAdmin();
   }
 
   @Get("/getAll")
@@ -43,7 +61,12 @@ export class PlansController {
 
   @UseGuards(JwtAuthGuard)
   @Patch(":id")
-  update(@Param("id", ParseIntPipe) id: number, @Body() dto: UpdatePlanDto) {
+  async update(
+    @Req() req: AuthedRequest,
+    @Param("id", ParseIntPipe) id: number,
+    @Body() dto: UpdatePlanDto,
+  ) {
+    await assertActiveAdmin(this.prisma, req.user, ADMIN_ONLY);
     return this.service.update(id, dto);
   }
 
@@ -55,7 +78,8 @@ export class PlansController {
 
   @UseGuards(JwtAuthGuard)
   @Delete(":id")
-  remove(@Param("id", ParseIntPipe) id: number) {
+  async remove(@Req() req: AuthedRequest, @Param("id", ParseIntPipe) id: number) {
+    await assertActiveAdmin(this.prisma, req.user, ADMIN_ONLY);
     return this.service.remove(id);
   }
 }

@@ -1,6 +1,9 @@
-import { Type } from "class-transformer";
+import { Transform, Type } from "class-transformer";
+import { formBool } from "src/middlewares/form-bool";
 import {
+  IsBoolean,
   IsEnum,
+  IsNotEmpty,
   IsIn,
   IsInt,
   IsOptional,
@@ -38,6 +41,12 @@ export class AdminPaymentsQuery {
   @IsIn(["document", "renewal"])
   type?: "document" | "renewal";
 
+  /** Bank transfer / payment link proofs waiting for an admin decision. */
+  @IsOptional()
+  @Transform(formBool)
+  @IsBoolean()
+  needsReview?: boolean;
+
   @IsOptional()
   @IsString()
   @MaxLength(120)
@@ -71,4 +80,24 @@ export class RequestToPayDto {
   @IsString()
   @MaxLength(20)
   mobileNumber?: string;
+}
+
+/** Multipart form: `method`, optional `reference`, optional file `image`. One of the two is required. */
+export class SubmitProofDto {
+  @IsIn(["PAYMENT_LINK", "BANK_TRANSFER"])
+  method: "PAYMENT_LINK" | "BANK_TRANSFER";
+
+  /** Transaction / transfer number from the bank or wallet receipt. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  reference?: string;
+}
+
+export class RejectProofDto {
+  /** Shown to the customer. */
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(500)
+  reason: string;
 }

@@ -90,7 +90,5 @@ export async function sendWelcomeMessage(
     timeout: 15000,
   });
 
-  console.log(res);
-
   return res.data; // يحتوي wamid
 }

@@ -82,17 +82,20 @@ export class UsersController {
 
   @UseGuards(JwtAuthGuard)
   @Get("/:id")
-  getOne(@Param("id") id: number) {
-    const result = this.userService.getUserByID(id);
+  getOne(@Param("id") id: number, @Req() req) {
+    return this.userService.getUserByID(+id, req.user as LoggedInUserType);
+  }
 
-    return result;
+  /** Soft delete: the account leaves the lists and is signed out; its policies stay. */
+  @UseGuards(JwtAuthGuard)
+  @Delete("/delete/:id")
+  deleteUser(@Param("id") id: number, @Req() req) {
+    return this.userService.deleteUser(+id, req.user as LoggedInUserType);
   }
 
   @UseGuards(JwtAuthGuard)
-  @Delete("/delete/:id")
-  deleteUser(@Param("id") id: number) {
-    const result = this.userService.deleteUser(+id);
-
-    return result;
+  @Post("/:id/restore")
+  restoreUser(@Param("id") id: number, @Req() req) {
+    return this.userService.restoreUser(+id, req.user as LoggedInUserType);
   }
 }

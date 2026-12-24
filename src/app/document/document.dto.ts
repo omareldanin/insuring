@@ -28,6 +28,17 @@ export const documentSelect = {
   paidKey: true,
   documentNumber: true,
   createdAt: true,
+  // Issued policy PDF: name and date only (download through a signed link).
+  policyFileName: true,
+  policyFileAt: true,
+  // Latest payment for the document itself (not its renewals): lets the app show
+  // "proof under review" or why a proof was rejected without another request.
+  payments: {
+    where: { renewalId: null },
+    orderBy: { createdAt: "desc" as const },
+    take: 1,
+    select: { provider: true, status: true, rejectionReason: true },
+  },
   user: {
     select: {
       id: true,

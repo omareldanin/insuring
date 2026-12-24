@@ -1147,6 +1147,13 @@ export class DocumentService {
           paidKey: true,
           paidImage: true,
           createdAt: true,
+          policyFileName: true,
+          policyFileAt: true,
+          payments: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { provider: true, status: true, rejectionReason: true },
+          },
           insuranceDocument: {
             select: documentSelect,
           },

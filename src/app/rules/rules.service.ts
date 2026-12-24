@@ -1,10 +1,14 @@
 import {
   BadRequestException,
+  ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { PrismaService } from "src/prisma/prisma.service";
 import {
+  CreateCarRangesDto,
   CreateCarRuleDto,
   CreateHealthRulesDto,
   CreateLifeRulesDto,
@@ -12,189 +16,422 @@ import {
   GetCarOffersDto,
   GetFamilyOffersDto,
   GetOffersDto,
+  UpdateCarGroupDto,
 } from "./rules.dto";
-import { CarRuleType } from "@prisma/client";
+import {
+  CarRuleType,
+  CarTypeEnum,
+  InsuranceTypeEnum,
+  Prisma,
+  UserRole,
+} from "@prisma/client";
+import {
+  assertPercent,
+  assertPrice,
+  assertValidRanges,
+  carKey,
+  groupBy,
+  sameName,
+} from "./rules.validation";
 
 @Injectable()
 export class RulesService {
   constructor(private prisma: PrismaService) {}
 
+  /* ================= ADMIN CHECK ================= */
+  /** Only an active admin may change prices. */
+  async assertAdmin(actor?: { id?: number }) {
+    if (!actor || !Number.isSafeInteger(actor.id))
+      throw new UnauthorizedException();
+    const user = await this.prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { role: true, active: true, deleted: true },
+    });
+    if (!user || !user.active || user.deleted)
+      throw new UnauthorizedException();
+    if (user.role !== UserRole.ADMIN)
+      throw new ForbiddenException({
+        message: "Only admins can change prices",
+        code: "FORBIDDEN",
+      });
+  }
+
+  private assertFound(wanted: number[], found: { id: number }[]) {
+    const ids = new Set(found.map((r) => r.id));
+    const missing = wanted.filter((id) => !ids.has(id));
+    if (missing.length)
+      throw new NotFoundException({
+        message: "Some of these prices no longer exist; refresh the page",
+        code: "RULE_NOT_FOUND",
+        ids: missing,
+      });
+  }
+
   /* ================= CREATE HEALTH RULES (BULK) ================= */
   async upsertHealthRules(dto: CreateHealthRulesDto) {
-    const queries = dto.rules.map((rule) => {
-      if (rule.id) {
-        // 🔁 UPDATE
-        return this.prisma.healthRules.update({
-          where: { id: rule.id },
-          data: {
-            from: rule.from,
-            to: rule.to,
-            gender: rule.gender,
-            insuranceType: rule.insuranceType,
-            price: rule.price,
-            planId: rule.planId,
-            insuranceCompanyId: rule.insuranceCompanyId,
-          },
+    for (const rule of dto.rules) assertPrice(rule.price);
+
+    return this.prisma.$transaction(async (tx) => {
+      const ids = dto.rules.map((r) => r.id).filter((id): id is number => !!id);
+      if (ids.length)
+        this.assertFound(
+          ids,
+          await tx.healthRules.findMany({
+            where: { id: { in: ids } },
+            select: { id: true },
+          }),
+        );
+
+      const segments = groupBy(
+        dto.rules,
+        (r) => `${r.insuranceCompanyId}|${r.planId}|${r.gender}`,
+      );
+      for (const items of segments.values()) {
+        const { insuranceCompanyId, planId, gender } = items[0];
+        const existing = await tx.healthRules.findMany({
+          where: { insuranceCompanyId, planId, gender },
+          select: { id: true, from: true, to: true },
         });
+        assertValidRanges(items, existing);
       }
 
-      // ➕ CREATE
-      return this.prisma.healthRules.create({
-        data: {
+      const saved = [];
+      for (const rule of dto.rules) {
+        const data = {
           from: rule.from,
           to: rule.to,
           gender: rule.gender,
-          insuranceType: rule.insuranceType,
+          insuranceType: InsuranceTypeEnum.HEALTH,
           price: rule.price,
           planId: rule.planId,
           insuranceCompanyId: rule.insuranceCompanyId,
-        },
-      });
+        };
+        saved.push(
+          rule.id
+            ? await tx.healthRules.update({ where: { id: rule.id }, data })
+            : await tx.healthRules.create({ data }),
+        );
+      }
+      return saved;
     });
-
-    return this.prisma.$transaction(queries);
   }
 
   /* ================= CREATE LIFE RULES (BULK) ================= */
   async upsertLifeRules(dto: CreateLifeRulesDto) {
-    const queries = dto.rules.map((rule) => {
-      if (rule.id) {
-        return this.prisma.lifeRules.update({
-          where: { id: rule.id },
-          data: {
-            from: rule.from,
-            to: rule.to,
-            gender: rule.gender,
-            insuranceType: rule.insuranceType,
-            persitage: rule.persitage,
-            planId: rule.planId,
-            insuranceCompanyId: rule.insuranceCompanyId,
-            years: rule.years,
-          },
+    for (const rule of dto.rules) assertPercent(rule.persitage);
+
+    return this.prisma.$transaction(async (tx) => {
+      const ids = dto.rules.map((r) => r.id).filter((id): id is number => !!id);
+      if (ids.length)
+        this.assertFound(
+          ids,
+          await tx.lifeRules.findMany({
+            where: { id: { in: ids } },
+            select: { id: true },
+          }),
+        );
+
+      const segments = groupBy(
+        dto.rules,
+        (r) => `${r.insuranceCompanyId}|${r.planId}|${r.gender}|${r.years}`,
+      );
+      for (const items of segments.values()) {
+        const { insuranceCompanyId, planId, gender, years } = items[0];
+        const existing = await tx.lifeRules.findMany({
+          where: { insuranceCompanyId, planId, gender, years },
+          select: { id: true, from: true, to: true },
         });
+        assertValidRanges(items, existing);
       }
 
-      return this.prisma.lifeRules.create({
-        data: {
+      const saved = [];
+      for (const rule of dto.rules) {
+        const data = {
           from: rule.from,
           to: rule.to,
           gender: rule.gender,
-          insuranceType: rule.insuranceType,
+          insuranceType: InsuranceTypeEnum.LIFE,
           persitage: rule.persitage,
           planId: rule.planId,
           insuranceCompanyId: rule.insuranceCompanyId,
           years: rule.years,
-        },
-      });
+        };
+        saved.push(
+          rule.id
+            ? await tx.lifeRules.update({ where: { id: rule.id }, data })
+            : await tx.lifeRules.create({ data }),
+        );
+      }
+      return saved;
     });
-
-    return this.prisma.$transaction(queries);
   }
 
-  async upsertCarRule(dto: CreateCarRuleDto & { id?: number }) {
+  /* ================= CAR VALUE RANGES (BULK) ================= */
+  async upsertCarRanges(dto: CreateCarRangesDto) {
+    for (const rule of dto.rules) assertPercent(rule.persitage);
+
     return this.prisma.$transaction(async (tx) => {
-      let ruleId: number;
+      const ids = dto.rules.map((r) => r.id).filter((id): id is number => !!id);
+      if (ids.length)
+        this.assertFound(
+          ids,
+          await tx.carRules.findMany({
+            where: { id: { in: ids }, ruleType: CarRuleType.RANGE },
+            select: { id: true },
+          }),
+        );
 
-      /* ================= UPDATE ================= */
-      if (dto.id) {
-        const existing = await tx.carRules.findUnique({
-          where: { id: dto.id },
+      await this.assertCarRanges(tx, dto.rules);
+
+      const saved = [];
+      for (const rule of dto.rules) {
+        const data = {
+          ruleType: CarRuleType.RANGE,
+          from: rule.from,
+          to: rule.to,
+          persitage: rule.persitage,
+          type: rule.type,
+          insuranceType: InsuranceTypeEnum.CAR,
+          planId: rule.planId,
+          insuranceCompanyId: rule.insuranceCompanyId,
+        };
+        saved.push(
+          rule.id
+            ? await tx.carRules.update({ where: { id: rule.id }, data })
+            : await tx.carRules.create({ data }),
+        );
+      }
+      return saved;
+    });
+  }
+
+  private async assertCarRanges(
+    tx: Prisma.TransactionClient,
+    rules: {
+      id?: number;
+      from: number;
+      to: number;
+      type: CarTypeEnum;
+      planId: number;
+      insuranceCompanyId: number;
+    }[],
+  ) {
+    const segments = groupBy(
+      rules,
+      (r) => `${r.insuranceCompanyId}|${r.planId}|${r.type}`,
+    );
+    for (const items of segments.values()) {
+      const { insuranceCompanyId, planId, type } = items[0];
+      const existing = await tx.carRules.findMany({
+        where: {
+          insuranceCompanyId,
+          planId,
+          type,
+          ruleType: CarRuleType.RANGE,
+        },
+        select: { id: true, from: true, to: true },
+      });
+      assertValidRanges(
+        items,
+        existing.map((r) => ({ id: r.id, from: r.from ?? 0, to: r.to ?? 0 })),
+      );
+    }
+  }
+
+  /* ================= CAR RULE (RANGE or GROUP) ================= */
+  async upsertCarRule(dto: CreateCarRuleDto & { id?: number }) {
+    assertPercent(dto.persitage);
+
+    return this.prisma.$transaction(async (tx) => {
+      const existing = dto.id
+        ? await tx.carRules.findUnique({ where: { id: dto.id } })
+        : null;
+      if (dto.id && !existing)
+        throw new NotFoundException({
+          message: "Some of these prices no longer exist; refresh the page",
+          code: "RULE_NOT_FOUND",
+          ids: [dto.id],
         });
 
-        if (!existing) {
-          throw new BadRequestException("Car rule not found");
-        }
-
-        const updated = await tx.carRules.update({
-          where: { id: dto.id },
-          data: {
-            ruleType: dto.ruleType,
-            persitage: dto.persitage,
-            insuranceType: dto.insuranceType,
+      if (dto.ruleType === CarRuleType.RANGE) {
+        if (dto.from == null || dto.to == null)
+          throw new BadRequestException({
+            message: "A range must start at 0 or more and end at or after its start",
+            code: "RULE_RANGE_INVALID",
+          });
+        await this.assertCarRanges(tx, [
+          {
+            id: dto.id,
+            from: dto.from,
+            to: dto.to,
+            type: dto.type,
             planId: dto.planId,
             insuranceCompanyId: dto.insuranceCompanyId,
-            type: dto.type,
-            from: dto.ruleType === "RANGE" ? dto.from : null,
-            to: dto.ruleType === "RANGE" ? dto.to : null,
           },
-        });
-
-        ruleId = updated.id;
+        ]);
       }
 
-      /* ================= CREATE ================= */
-      if (!dto.id) {
-        const created = await tx.carRules.create({
-          data: {
-            ruleType: dto.ruleType,
-            persitage: dto.persitage,
-            insuranceType: dto.insuranceType,
-            planId: dto.planId,
-            type: dto.type,
-            insuranceCompanyId: dto.insuranceCompanyId,
-            from: dto.ruleType === "RANGE" ? dto.from : null,
-            to: dto.ruleType === "RANGE" ? dto.to : null,
+      /* ---------- group rows to add ---------- */
+      const rows: {
+        groupName: string;
+        makeId: number;
+        modelId: number | null;
+        year: number;
+      }[] = [];
+      if (dto.ruleType === CarRuleType.GROUP) {
+        const groups = dto.groups ?? [];
+        // A new group needs cars; an edit may only change the percentage.
+        if (!dto.id && !groups.some((g) => g.cars?.some((c) => c.years?.length)))
+          throw new BadRequestException({
+            message: "Add at least one car with its years to the group",
+            code: "GROUP_NO_CARS",
+          });
+
+        const mine = dto.id
+          ? await tx.carRuleGroup.findMany({
+              where: { ruleId: dto.id },
+              select: { makeId: true, modelId: true, year: true },
+            })
+          : [];
+        const already = new Set(mine.map(carKey));
+
+        for (const group of groups)
+          for (const car of group.cars ?? [])
+            for (const year of car.years ?? []) {
+              const row = {
+                groupName: group.groupName,
+                makeId: car.makeId,
+                modelId: car.modelId ?? null,
+                year,
+              };
+              const key = carKey(row);
+              if (!already.has(key)) {
+                already.add(key);
+                rows.push(row);
+              }
+            }
+
+        const others = await tx.carRuleGroup.findMany({
+          where: {
+            rule: {
+              insuranceCompanyId: dto.insuranceCompanyId,
+              planId: dto.planId,
+              type: dto.type,
+              ruleType: CarRuleType.GROUP,
+              ...(dto.id ? { id: { not: dto.id } } : {}),
+            },
           },
-        });
-
-        ruleId = created.id;
-      }
-
-      /* ================= GROUP RULE HANDLING ================= */
-      if (dto.ruleType === "GROUP") {
-        if (!dto.groups || dto.groups.length === 0) {
-          throw new BadRequestException("GROUP rule must contain groups");
-        }
-        const existingGroups = await tx.carRuleGroup.findMany({
-          where: { ruleId },
           select: {
             groupName: true,
             makeId: true,
             modelId: true,
             year: true,
+            make: { select: { name: true } },
+            model: { select: { name: true } },
           },
         });
 
-        const existingSet = new Set(
-          existingGroups.map(
-            (g) =>
-              `${g.groupName}-${g.makeId}-${g.modelId ?? "null"}-${g.year}`,
-          ),
-        );
-
-        const rows = [];
-
-        for (const group of dto.groups) {
-          for (const car of group.cars) {
-            for (const year of car.years) {
-              const key = `${group.groupName}-${car.makeId}-${car.modelId ?? "null"}-${year}`;
-
-              if (!existingSet.has(key)) {
-                rows.push({
-                  ruleId,
-                  groupName: group.groupName,
-                  makeId: car.makeId,
-                  modelId: car.modelId ?? null,
-                  year,
-                });
-              }
-            }
-          }
+        if (!dto.id) {
+          const name = groups[0]?.groupName ?? "";
+          if (others.some((g) => sameName(g.groupName, name)))
+            throw new BadRequestException({
+              message: "Another group already has this name",
+              code: "GROUP_NAME_TAKEN",
+            });
         }
 
-        if (rows.length > 0) {
-          await tx.carRuleGroup.createMany({
-            data: rows,
-            skipDuplicates: true, // extra safety
+        // A car and year may be priced by one group only, or the app shows two offers.
+        const taken = new Map(others.map((g) => [carKey(g), g]));
+        const conflicts = rows
+          .map((r) => taken.get(carKey(r)))
+          .filter((g): g is (typeof others)[number] => !!g);
+        if (conflicts.length)
+          throw new BadRequestException({
+            message: "Some of these cars are already priced by another group",
+            code: "GROUP_CAR_CONFLICT",
+            conflicts: conflicts.slice(0, 5).map((g) => ({
+              make: g.make.name,
+              model: g.model?.name ?? null,
+              year: g.year,
+              groupName: g.groupName,
+            })),
+            count: conflicts.length,
           });
-        }
       }
+
+      const data = {
+        ruleType: dto.ruleType,
+        persitage: dto.persitage,
+        insuranceType: InsuranceTypeEnum.CAR,
+        planId: dto.planId,
+        insuranceCompanyId: dto.insuranceCompanyId,
+        type: dto.type,
+        from: dto.ruleType === CarRuleType.RANGE ? dto.from : null,
+        to: dto.ruleType === CarRuleType.RANGE ? dto.to : null,
+      };
+      const rule = dto.id
+        ? await tx.carRules.update({ where: { id: dto.id }, data })
+        : await tx.carRules.create({ data });
+
+      if (rows.length)
+        await tx.carRuleGroup.createMany({
+          data: rows.map((r) => ({ ...r, ruleId: rule.id })),
+        });
 
       return {
         success: true,
-        ruleId,
+        ruleId: rule.id,
         mode: dto.id ? "UPDATED" : "CREATED",
+        added: rows.length,
       };
+    });
+  }
+
+  /* ================= EDIT A CAR GROUP (name / percentage) ================= */
+  async updateCarGroup(id: number, dto: UpdateCarGroupDto) {
+    if (dto.persitage !== undefined) assertPercent(dto.persitage);
+
+    return this.prisma.$transaction(async (tx) => {
+      const rule = await tx.carRules.findUnique({ where: { id } });
+      if (!rule || rule.ruleType !== CarRuleType.GROUP)
+        throw new NotFoundException({
+          message: "Some of these prices no longer exist; refresh the page",
+          code: "RULE_NOT_FOUND",
+          ids: [id],
+        });
+
+      if (dto.groupName) {
+        const taken = await tx.carRuleGroup.findFirst({
+          where: {
+            groupName: { equals: dto.groupName, mode: "insensitive" },
+            rule: {
+              id: { not: id },
+              insuranceCompanyId: rule.insuranceCompanyId,
+              planId: rule.planId,
+              type: rule.type,
+              ruleType: CarRuleType.GROUP,
+            },
+          },
+          select: { id: true },
+        });
+        if (taken)
+          throw new BadRequestException({
+            message: "Another group already has this name",
+            code: "GROUP_NAME_TAKEN",
+          });
+        await tx.carRuleGroup.updateMany({
+          where: { ruleId: id },
+          data: { groupName: dto.groupName },
+        });
+      }
+
+      if (dto.persitage !== undefined)
+        await tx.carRules.update({
+          where: { id },
+          data: { persitage: dto.persitage },
+        });
+
+      return { success: true, ruleId: id };
     });
   }
 
@@ -235,8 +472,10 @@ export class RulesService {
         createdAt: true,
         ruleType: true,
         type: true,
+        planId: true,
         carGroups: {
           select: {
+            id: true,
             groupName: true,
             makeId: true,
             modelId: true,
@@ -276,6 +515,7 @@ export class RulesService {
             to: r.to,
             type: r.type,
             persitage: r.persitage,
+            planId: r.planId,
             createdAt: r.createdAt,
           });
         }
@@ -293,33 +533,52 @@ export class RulesService {
 
             const group = groupsMap.get(g.groupName);
 
-            const carKey = `${g.makeId}-${g.modelId ?? "null"}`;
+            const modelKey = `${g.makeId}-${g.modelId ?? "null"}`;
 
-            if (!group.carsMap.has(carKey)) {
-              group.carsMap.set(carKey, {
+            if (!group.carsMap.has(modelKey)) {
+              group.carsMap.set(modelKey, {
                 makeId: g.makeId,
                 modelId: g.modelId,
                 make: g.make,
                 model: g.model,
                 years: [],
+                items: [],
               });
             }
 
-            const car = group.carsMap.get(carKey);
+            const car = group.carsMap.get(modelKey);
 
             if (!car.years.includes(g.year)) {
               car.years.push(g.year);
             }
+            // Row ids, so one car (or one year) can be removed from the group.
+            car.items.push({ id: g.id, year: g.year });
           }
 
           acc[type].groups.push({
             id: r.id,
             persitage: r.persitage,
             type: r.type,
+            planId: r.planId,
             createdAt: r.createdAt,
             groups: Array.from(groupsMap.values()).map((g) => ({
               groupName: g.groupName,
-              cars: Array.from(g.carsMap.values()),
+              cars: (
+                Array.from(g.carsMap.values()) as {
+                  make: { name: string };
+                  model: { name: string } | null;
+                  years: number[];
+                }[]
+              )
+                .map((c) => ({
+                  ...c,
+                  years: [...c.years].sort((a, b) => a - b),
+                }))
+                .sort(
+                  (a, b) =>
+                    a.make.name.localeCompare(b.make.name) ||
+                    (a.model?.name ?? "").localeCompare(b.model?.name ?? ""),
+                ),
             })),
           });
         }
@@ -698,107 +957,88 @@ export class RulesService {
     };
   }
 
-  async deleteHealthRules(dto: DeleteRulesDto) {
-    const existing = await this.prisma.healthRules.findMany({
-      where: {
-        id: { in: dto.ids },
-      },
-      select: { id: true },
-    });
-
-    const existingIds = existing.map((r) => r.id);
-
-    const notFoundIds = dto.ids.filter((id) => !existingIds.includes(id));
-
-    if (notFoundIds.length > 0) {
-      throw new BadRequestException({
-        message: "Some health rules do not exist",
-        notFoundIds,
+  private inUse(count: number) {
+    if (count > 0)
+      throw new ConflictException({
+        message:
+          "Some of these prices are used by issued policies; edit them instead of deleting",
+        code: "RULE_IN_USE",
+        count,
       });
-    }
+  }
 
-    return this.prisma.healthRules.deleteMany({
-      where: {
-        id: { in: dto.ids },
-      },
+  async deleteHealthRules(dto: DeleteRulesDto) {
+    return this.prisma.$transaction(async (tx) => {
+      this.assertFound(
+        dto.ids,
+        await tx.healthRules.findMany({
+          where: { id: { in: dto.ids } },
+          select: { id: true },
+        }),
+      );
+      this.inUse(await tx.member.count({ where: { ruleId: { in: dto.ids } } }));
+      return tx.healthRules.deleteMany({ where: { id: { in: dto.ids } } });
     });
   }
 
   async deleteLifeRules(dto: DeleteRulesDto) {
-    const existing = await this.prisma.lifeRules.findMany({
-      where: {
-        id: { in: dto.ids },
-      },
-      select: { id: true },
-    });
-
-    const existingIds = existing.map((r) => r.id);
-
-    const notFoundIds = dto.ids.filter((id) => !existingIds.includes(id));
-
-    if (notFoundIds.length > 0) {
-      throw new BadRequestException({
-        message: "Some life rules do not exist",
-        notFoundIds,
-      });
-    }
-
-    return this.prisma.lifeRules.deleteMany({
-      where: {
-        id: { in: dto.ids },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      this.assertFound(
+        dto.ids,
+        await tx.lifeRules.findMany({
+          where: { id: { in: dto.ids } },
+          select: { id: true },
+        }),
+      );
+      this.inUse(
+        await tx.insuranceDocumentLifeInfo.count({
+          where: { ruleId: { in: dto.ids } },
+        }),
+      );
+      return tx.lifeRules.deleteMany({ where: { id: { in: dto.ids } } });
     });
   }
 
+  /** Deletes car ranges or whole car groups (with their cars). */
   async deleteCarRules(dto: DeleteRulesDto) {
-    const existing = await this.prisma.carRules.findMany({
-      where: {
-        id: { in: dto.ids },
-      },
-      select: { id: true },
-    });
-
-    const existingIds = existing.map((r) => r.id);
-
-    const notFoundIds = dto.ids.filter((id) => !existingIds.includes(id));
-
-    if (notFoundIds.length > 0) {
-      throw new BadRequestException({
-        message: "Some life rules do not exist",
-        notFoundIds,
-      });
-    }
-
-    return this.prisma.carRules.deleteMany({
-      where: {
-        id: { in: dto.ids },
-      },
+    return this.prisma.$transaction(async (tx) => {
+      this.assertFound(
+        dto.ids,
+        await tx.carRules.findMany({
+          where: { id: { in: dto.ids } },
+          select: { id: true },
+        }),
+      );
+      this.inUse(
+        await tx.insuranceDocumentCarInfo.count({
+          where: { ruleId: { in: dto.ids } },
+        }),
+      );
+      return tx.carRules.deleteMany({ where: { id: { in: dto.ids } } });
     });
   }
 
+  /** Removes cars (make/model/year rows) from groups; a group keeps at least one car. */
   async deleteCarRulesGroupItem(dto: DeleteRulesDto) {
-    const existing = await this.prisma.carRuleGroup.findMany({
-      where: {
-        id: { in: dto.ids },
-      },
-      select: { id: true },
-    });
-
-    const existingIds = existing.map((r) => r.id);
-
-    const notFoundIds = dto.ids.filter((id) => !existingIds.includes(id));
-
-    if (notFoundIds.length > 0) {
-      throw new BadRequestException({
-        message: "Some life rules do not exist",
-        notFoundIds,
+    return this.prisma.$transaction(async (tx) => {
+      const items = await tx.carRuleGroup.findMany({
+        where: { id: { in: dto.ids } },
+        select: { id: true, ruleId: true },
       });
-    }
+      this.assertFound(dto.ids, items);
 
-    return this.prisma.carRuleGroup.deleteMany({
-      where: {
-        id: { in: dto.ids },
-      },
+      for (const ruleId of new Set(items.map((i) => i.ruleId))) {
+        const left = await tx.carRuleGroup.count({
+          where: { ruleId, id: { notIn: dto.ids } },
+        });
+        if (left === 0)
+          throw new BadRequestException({
+            message: "A group needs at least one car; delete the group instead",
+            code: "GROUP_EMPTY",
+          });
+      }
+
+      return tx.carRuleGroup.deleteMany({ where: { id: { in: dto.ids } } });
     });
   }
 }

@@ -30,6 +30,10 @@ function setup(current: ReturnType<typeof account>, target = current) {
       create: jest.fn(),
       update: jest.fn(async ({ data }) => ({ ...target, ...data })),
     },
+    admin: { upsert: jest.fn() },
+    partner: { upsert: jest.fn() },
+    refreshSession: { deleteMany: jest.fn() },
+    $transaction: jest.fn(async (fn: any) => fn(prisma)),
   };
   return { prisma, users: new UsersService(prisma as any) };
 }

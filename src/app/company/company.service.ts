@@ -12,37 +12,140 @@ import {
 } from "./company.dto";
 import { LoggedInUserType } from "../auth/auth.dto";
 import { PaymentType } from "@prisma/client";
+import { upgHexKey } from "../payments/payment-utils";
+import { decryptSecret, encryptSecret } from "../payments/payment-secrets";
+import {
+  validUpgMerchantId,
+  validUpgTerminalId,
+} from "../payments/upg.config";
+
+const clean = (value?: string | null) => value?.trim() || null;
+
+/** Payment settings shown in the dashboard. UPG keys are write-only: only whether one is stored. */
+const paymentFieldsSelect = {
+  paymentType: true,
+  paymentLink: true,
+  bankName: true,
+  accountNumber: true,
+  upgEnabled: true,
+  upgMerchantId: true,
+  upgTerminalId: true,
+  upgSecretKey: true,
+  upgNotificationKey: true,
+} as const;
+
+function withoutSecrets<
+  T extends { upgSecretKey?: string | null; upgNotificationKey?: string | null },
+>(company: T) {
+  const { upgSecretKey, upgNotificationKey, ...rest } = company;
+  return {
+    ...rest,
+    upgHasSecretKey: !!upgSecretKey,
+    upgHasNotificationKey: !!upgNotificationKey,
+  };
+}
 
 @Injectable()
 export class CompanyService {
   constructor(private prisma: PrismaService) {}
 
-  // helper inside CompanyService
+  /** Payment link and bank account are independent: a company can offer both. */
   private buildPaymentData(dto: CreateCompanyDto) {
-    if (!dto.paymentType) {
-      return {
-        paymentType: null,
-        paymentLink: null,
-        bankName: null,
-        accountNumber: null,
-      };
-    }
-
-    if (dto.paymentType === PaymentType.PAYMENT_LINK) {
-      return {
-        paymentType: PaymentType.PAYMENT_LINK,
-        paymentLink: dto.paymentLink,
-        bankName: null,
-        accountNumber: null,
-      };
-    }
-
-    // BANK_ACCOUNT
+    const paymentLink = clean(dto.paymentLink);
+    const bankName = clean(dto.bankName);
+    const accountNumber = clean(dto.accountNumber);
+    if (paymentLink && !/^https?:\/\/\S+$/i.test(paymentLink))
+      throw new BadRequestException(
+        "The payment link must start with https://",
+      );
+    if (!bankName !== !accountNumber)
+      throw new BadRequestException(
+        "Enter both the bank name and the account number",
+      );
     return {
-      paymentType: PaymentType.BANK_ACCOUNT,
-      paymentLink: null,
-      bankName: dto.bankName,
-      accountNumber: dto.accountNumber,
+      paymentLink,
+      bankName,
+      accountNumber,
+      // Kept for older app versions, which show a single method.
+      paymentType: paymentLink
+        ? PaymentType.PAYMENT_LINK
+        : bankName
+          ? PaymentType.BANK_ACCOUNT
+          : null,
+    };
+  }
+
+  /**
+   * The company's own UPG account. Untouched when the form sends no UPG field.
+   * An empty key field keeps the stored key; clearing the merchant ID removes the account.
+   */
+  private buildUpgData(
+    dto: CreateCompanyDto,
+    existing: {
+      upgSecretKey: string | null;
+      upgNotificationKey: string | null;
+    } | null,
+  ) {
+    const touched = [
+      dto.upgEnabled,
+      dto.upgMerchantId,
+      dto.upgTerminalId,
+      dto.upgSecretKey,
+      dto.upgNotificationKey,
+    ].some((value) => value !== undefined);
+    if (!touched) return {};
+    const enabled = dto.upgEnabled === true;
+    const merchantId = clean(dto.upgMerchantId);
+    const terminalId = clean(dto.upgTerminalId);
+    if (!merchantId && !terminalId) {
+      if (enabled)
+        throw new BadRequestException(
+          "Enter the UPG merchant ID, terminal ID and secret key",
+        );
+      return {
+        upgEnabled: false,
+        upgMerchantId: null,
+        upgTerminalId: null,
+        upgSecretKey: null,
+        upgNotificationKey: null,
+      };
+    }
+    if (!merchantId || !validUpgMerchantId(merchantId))
+      throw new BadRequestException(
+        "The UPG merchant ID must be 11 to 18 characters",
+      );
+    if (!terminalId || !validUpgTerminalId(terminalId))
+      throw new BadRequestException(
+        "The UPG terminal ID must be 6 to 8 characters",
+      );
+    const key = (value: string | null, label: string) => {
+      if (!value) return null;
+      if (!upgHexKey(value))
+        throw new BadRequestException(
+          `The UPG ${label} must be the hex key from the bank`,
+        );
+      return encryptSecret(value);
+    };
+    const secret =
+      key(clean(dto.upgSecretKey), "secret key") ??
+      existing?.upgSecretKey ??
+      null;
+    const notification =
+      key(clean(dto.upgNotificationKey), "notification key") ??
+      existing?.upgNotificationKey ??
+      null;
+    if (enabled && !decryptSecret(secret))
+      throw new BadRequestException(
+        secret
+          ? "The stored UPG secret key can no longer be read; enter it again"
+          : "Enter the UPG secret key",
+      );
+    return {
+      upgEnabled: enabled,
+      upgMerchantId: merchantId,
+      upgTerminalId: terminalId,
+      upgSecretKey: secret,
+      upgNotificationKey: notification,
     };
   }
   /* ================= CREATE COMPANY ================= */
@@ -66,6 +169,7 @@ export class CompanyService {
         companyType: dto.companyType,
         insuranceTypes: dto.insuranceTypes,
         ...this.buildPaymentData(dto),
+        ...this.buildUpgData(dto, null),
         companyPlans: {
           create: dto.plans.map((plan) => ({
             planId: plan.planId,
@@ -103,6 +207,7 @@ export class CompanyService {
     if (params.search) {
       where.OR = [
         { name: { contains: params.search, mode: "insensitive" } },
+        { arName: { contains: params.search, mode: "insensitive" } },
         { email: { contains: params.search, mode: "insensitive" } },
       ];
     }
@@ -121,10 +226,7 @@ export class CompanyService {
           refundEmail: true,
           companyType: true,
           insuranceTypes: true,
-          paymentType: true,
-          paymentLink: true,
-          bankName: true,
-          accountNumber: true,
+          ...paymentFieldsSelect,
           ruleType: true,
           createdAt: true,
         },
@@ -134,7 +236,7 @@ export class CompanyService {
     ]);
 
     return {
-      data,
+      data: data.map(withoutSecrets),
       meta: {
         page,
         size,
@@ -158,10 +260,7 @@ export class CompanyService {
         companyType: true,
         insuranceTypes: true,
         ruleType: true,
-        paymentType: true,
-        paymentLink: true,
-        bankName: true,
-        accountNumber: true,
+        ...paymentFieldsSelect,
         companyPlans: {
           select: {
             id: true,
@@ -176,12 +275,16 @@ export class CompanyService {
 
     if (!company) throw new NotFoundException("Company not found");
 
-    return company;
+    return withoutSecrets(company);
   }
 
   /* ================= UPDATE COMPANY ================= */
   async update(id: number, dto: CreateCompanyDto) {
-    await this.findOne(id);
+    const existing = await this.prisma.insuranceCompany.findUnique({
+      where: { id },
+      select: { upgSecretKey: true, upgNotificationKey: true },
+    });
+    if (!existing) throw new NotFoundException("Company not found");
 
     return this.prisma.insuranceCompany.update({
       where: { id },
@@ -194,6 +297,7 @@ export class CompanyService {
         companyType: dto.companyType,
         insuranceTypes: dto.insuranceTypes,
         ...this.buildPaymentData(dto),
+        ...this.buildUpgData(dto, existing),
         companyPlans: {
           deleteMany: {},
           create: dto.plans.map((plan) => ({
