@@ -964,7 +964,11 @@ export class DocumentService {
   }
 
   async createRefund(dto: CreateRefundDto, actor: LoggedInUserType) {
+    console.log(dto);
     await this.payments.assertDocumentAccess(dto.documentId, actor);
+
+    console.log(dto);
+
     const document = await this.prisma.insuranceDocument.findUnique({
       where: { id: dto.documentId },
       include: {
